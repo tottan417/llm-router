@@ -25,6 +25,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 )
 
 type Router struct {
@@ -132,6 +133,17 @@ const (
 	dialLoopbackOnly
 )
 
+func (m dialMode) String() string {
+	switch m {
+	case dialAllowPrivate:
+		return "allow_private"
+	case dialLoopbackOnly:
+		return "loopback_only"
+	default:
+		return "strict"
+	}
+}
+
 func modeForAlias(a Alias) dialMode {
 	u, err := parseUpstream(a.Upstream)
 	if err == nil && isLoopbackHost(u.Hostname()) {
@@ -172,6 +184,15 @@ var blockedHosts = []net.IP{
 	net.ParseIP("fd00:ec2::254"),   // AWS IMDS over IPv6 (also inside fd00:ec2::/112 above)
 	net.ParseIP("168.63.129.16"),   // Azure WireServer (sits in public space, so modes alone would pass it)
 	net.ParseIP("100.100.100.200"), // Alibaba Cloud IMDS (inside CGNAT, so dialAllowPrivate would pass it)
+	net.ParseIP("192.0.0.192"),     // Oracle Cloud legacy IMDS (sits in the 192.0.0.0/24 special-purpose range)
+}
+
+// allowPrivateExtra lists ranges dialAllowPrivate refuses on top of
+// blockedAlways: "this host" and reserved space are never a LAN
+// service, even on a network an operator opted into trusting.
+var allowPrivateExtra = []*net.IPNet{
+	mustCIDR("0.0.0.0/8"),
+	mustCIDR("240.0.0.0/4"),
 }
 
 // strictExtra lists ranges dialStrict refuses on top of the generic
@@ -226,7 +247,8 @@ func ipAllowed(ip net.IP, mode dialMode) bool {
 	case dialLoopbackOnly:
 		return ip.IsLoopback()
 	case dialAllowPrivate:
-		return !ip.IsLinkLocalUnicast() && !ip.IsLinkLocalMulticast() &&
+		return !inAny(ip, allowPrivateExtra) &&
+			!ip.IsLinkLocalUnicast() && !ip.IsLinkLocalMulticast() &&
 			!ip.IsUnspecified() && !ip.IsMulticast()
 	default: // dialStrict
 		return !ip.IsLoopback() && !ip.IsPrivate() &&
@@ -319,22 +341,33 @@ func NewRouter(cfg *Config) *Router {
 // writeJSONError answers with a JSON body AND an application/json
 // content type (http.Error would label the same body text/plain,
 // which strict clients reject).
-// writeJSONErrorClose is writeJSONError for responses sent BEFORE
-// the request body has been read (auth rejections, method and
-// media-type refusals, overload, a failed body read). After such a
-// response, net/http tries to drain whatever body bytes remain —
-// or were declared but never sent — before reusing the connection,
-// and that drain would hold the connection (and its listener slot)
-// until the ReadTimeout boundary. Two signals together end it at
-// once: Connection: close tells the client not to reuse the
-// connection, and an already-expired read deadline makes the
-// server's drain read fail immediately (the Connection header
-// alone does NOT skip the drain on its own — verified against a
-// live server: the connection stayed open). The response itself is
-// unaffected: writes use the write deadline, not the read one.
-func writeJSONErrorClose(w http.ResponseWriter, status int, msg string) {
+// markClose asks for the connection to be closed once the current
+// response is out: the Connection header tells the client not to
+// reuse it, and an already-expired read deadline makes the
+// server's post-response drain of any unread body fail immediately
+// instead of holding the connection (and its listener slot) until
+// ReadTimeout. The header alone does NOT skip the drain (verified
+// against a live server: the connection stayed open); the deadline
+// alone would work, and the pair is belt and braces. Writes are
+// unaffected: they use the write deadline, not the read one.
+// HTTP/2 is skipped entirely: there a "body" is one stream among
+// many on a shared connection, closing buys nothing, and
+// connection-scoped signals do not belong in a stream response.
+func markClose(w http.ResponseWriter, r *http.Request) {
+	if r != nil && r.ProtoMajor >= 2 {
+		return
+	}
 	w.Header().Set("Connection", "close")
 	_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+}
+
+// writeJSONErrorClose is writeJSONError for responses sent BEFORE
+// the request body has been read (auth rejections, method and
+// media-type refusals, overload, a failed body read): the
+// connection is closed promptly (see markClose) instead of being
+// held by a drain of body bytes that may never arrive.
+func writeJSONErrorClose(w http.ResponseWriter, r *http.Request, status int, msg string) {
+	markClose(w, r)
 	writeJSONError(w, status, msg)
 }
 
@@ -347,7 +380,7 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 func (rt *Router) handleChat(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	if r.Method != http.MethodPost {
-		writeJSONErrorClose(w, http.StatusMethodNotAllowed, "method not allowed")
+		writeJSONErrorClose(w, r, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
 	// Bound total in-flight requests (including slow body uploads)
@@ -356,7 +389,7 @@ func (rt *Router) handleChat(w http.ResponseWriter, r *http.Request) {
 	case rt.inflight <- struct{}{}:
 		defer func() { <-rt.inflight }()
 	default:
-		writeJSONErrorClose(w, http.StatusServiceUnavailable, "too many concurrent requests")
+		writeJSONErrorClose(w, r, http.StatusServiceUnavailable, "too many concurrent requests")
 		return
 	}
 	// Reserve this request's worst-case body bytes from the global
@@ -367,7 +400,7 @@ func (rt *Router) handleChat(w http.ResponseWriter, r *http.Request) {
 		reserve = totalBodyBudgetBytes
 	}
 	if !rt.bodyBudget.tryAcquire(reserve) {
-		writeJSONErrorClose(w, http.StatusServiceUnavailable, "too many concurrent requests")
+		writeJSONErrorClose(w, r, http.StatusServiceUnavailable, "too many concurrent requests")
 		return
 	}
 	// The reservation is released EARLY — as soon as the final
@@ -381,7 +414,7 @@ func (rt *Router) handleChat(w http.ResponseWriter, r *http.Request) {
 	defer release()
 	mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mt != "application/json" {
-		writeJSONErrorClose(w, http.StatusUnsupportedMediaType, "content type must be application/json")
+		writeJSONErrorClose(w, r, http.StatusUnsupportedMediaType, "content type must be application/json")
 		return
 	}
 	// Bound the body read itself so a client that never finishes
@@ -405,13 +438,14 @@ func (rt *Router) handleChat(w http.ResponseWriter, r *http.Request) {
 		// violation; the two need different statuses or operators
 		// cannot tell a broken client from an oversized one.
 		if errors.Is(err, os.ErrDeadlineExceeded) {
-			writeJSONErrorClose(w, http.StatusRequestTimeout, "request body read timed out")
+			writeJSONErrorClose(w, r, http.StatusRequestTimeout, "request body read timed out")
 		} else {
-			writeJSONErrorClose(w, http.StatusRequestEntityTooLarge, "request body too large or unreadable")
+			writeJSONErrorClose(w, r, http.StatusRequestEntityTooLarge, "request body too large or unreadable")
 		}
 		return
 	}
 	aliasName, fields, err := parseModelField(body)
+	body = nil // the parsed fields are the only copy the attempts need
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid request body")
 		log.Printf("chat alias=invalid status=400 ms=%d", time.Since(start).Milliseconds())
@@ -471,7 +505,7 @@ func (rt *Router) handleChat(w http.ResponseWriter, r *http.Request) {
 			used = at.name
 			break
 		}
-		log.Printf("upstream alias=%s attempt=%d failed: %v", at.name, i+1, err)
+		log.Printf("upstream alias=%s attempt=%d failed: %s", at.name, i+1, sanitizeForLog(err.Error(), 256))
 		if !retryable {
 			break
 		}
@@ -496,8 +530,15 @@ func (rt *Router) handleChat(w http.ResponseWriter, r *http.Request) {
 
 func (rt *Router) handleModels(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		writeJSONErrorClose(w, http.StatusMethodNotAllowed, "method not allowed")
+		writeJSONErrorClose(w, r, http.StatusMethodNotAllowed, "method not allowed")
 		return
+	}
+	// A GET that nevertheless declares a body is answered normally
+	// but on a closing connection: this handler never reads a body,
+	// and bytes declared but never sent would otherwise hold the
+	// connection in the server's drain until ReadTimeout.
+	if r.ContentLength != 0 || len(r.TransferEncoding) > 0 {
+		markClose(w, r)
 	}
 	type modelEntry struct {
 		ID      string `json:"id"`
@@ -560,6 +601,22 @@ func (rt *Router) tryAlias(w http.ResponseWriter, r *http.Request, alias Alias, 
 			upReq.Header.Set("Authorization", "Bearer "+key)
 		}
 	}
+	// dropRequest releases this attempt's copy of the request body
+	// once the response is committed to the client. Until it runs,
+	// the retention chain resp -> upReq -> GetBody/Body keeps
+	// newBody (and, through handleChat, fields) alive for the whole
+	// relay — up to the 15-minute stream cap — even though the
+	// budget reservation was already returned, which would let many
+	// concurrent long streams hold far more body memory than the
+	// budget ever accounted for. The request has been fully sent by
+	// the time Do returns, and redirects (the only GetBody consumer)
+	// are refused, so nothing needs these references any more.
+	dropRequest := func() {
+		upReq.GetBody = nil
+		upReq.Body = nil
+		newBody = nil
+		clear(fields)
+	}
 	resp, err := rt.clientFor(modeForAlias(alias)).Do(upReq)
 	if err != nil {
 		return 0, false, true, err
@@ -593,9 +650,22 @@ func (rt *Router) tryAlias(w http.ResponseWriter, r *http.Request, alias Alias, 
 	}
 	ctOK := false
 	mt := ""
+	ctValue := ""
 	if len(cts) == 1 {
-		mt, _, _ = mime.ParseMediaType(cts[0])
-		ctOK = mt == "application/json" || mt == "text/event-stream"
+		// A parse error disqualifies the header: ParseMediaType
+		// returns a usable media type even for a malformed
+		// parameter section, so "application/json; junk;
+		// text/html" would otherwise pass on the strength of its
+		// first token. On success the value forwarded below is a
+		// RE-SERIALIZATION of the parsed parts, never the raw
+		// header, so what reaches the client is exactly what was
+		// validated here.
+		if parsed, params, perr := mime.ParseMediaType(cts[0]); perr == nil &&
+			(parsed == "application/json" || parsed == "text/event-stream") {
+			if formatted := mime.FormatMediaType(parsed, params); formatted != "" {
+				mt, ctValue, ctOK = parsed, formatted, true
+			}
+		}
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		// On a success response, only the two media types a chat API
@@ -625,6 +695,7 @@ func (rt *Router) tryAlias(w http.ResponseWriter, r *http.Request, alias Alias, 
 				w.Header().Add(k, v)
 			}
 		}
+		dropRequest()
 		releaseBudget()
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(resp.StatusCode)
@@ -636,17 +707,22 @@ func (rt *Router) tryAlias(w http.ResponseWriter, r *http.Request, alias Alias, 
 	// upstream chose for itself, headers named by a Connection token,
 	// ...) stays between the router and the upstream.
 	for _, k := range responseHeaderAllowlist {
+		if k == "Content-Type" {
+			continue // set below, from the validated re-serialization
+		}
 		for _, v := range resp.Header.Values(k) {
 			w.Header().Add(k, v)
 		}
 	}
+	w.Header().Set("Content-Type", ctValue)
+	dropRequest()
 	// The body has been sent upstream and the response is about to
 	// be relayed: the body budget's work is done (see handleChat).
 	releaseBudget()
 	w.WriteHeader(resp.StatusCode)
 	// From here the response is committed to the client (sent=true):
 	// if relayBody fails, the caller must not append an error body.
-	if err := relayBody(w, resp, timer); err != nil {
+	if err := relayBody(w, ctx, resp, timer); err != nil {
 		// The status (and possibly bytes) already went out; a fallback
 		// cannot take them back, so this failure is final.
 		return resp.StatusCode, true, false, err
@@ -665,8 +741,10 @@ var responseHeaderAllowlist = []string{
 // function resets that timer on every chunk), each write to the
 // client gets a fresh write deadline, and the total relayed size is
 // capped.
-func relayBody(w http.ResponseWriter, resp *http.Response, timer *time.Timer) error {
-	ctx := resp.Request.Context()
+func relayBody(w http.ResponseWriter, ctx context.Context, resp *http.Response, timer *time.Timer) error {
+	// The attempt context arrives as a parameter rather than via
+	// resp.Request: tryAlias drops its references to the request
+	// (and with them the request body) before the relay starts.
 	rc := http.NewResponseController(w)
 	// The per-chunk write deadlines set below live on the shared
 	// connection: left in place, they would poison the NEXT request
@@ -845,7 +923,12 @@ func sanitizeForLog(s string, maxRunes int) string {
 	var b strings.Builder
 	n := 0
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+		// unicode.IsPrint excludes the C0 and C1 control ranges
+		// AND the format characters (bidi overrides such as
+		// U+202E, zero-width marks, unassigned code points):
+		// anything a terminal or log viewer could interpret as
+		// an instruction rather than text becomes a dot.
+		if !unicode.IsPrint(r) {
 			r = '.'
 		}
 		if n >= maxRunes {
@@ -905,7 +988,7 @@ func authMiddleware(next http.Handler) http.Handler {
 			// clients always name the host they meant to reach.
 			if host := hostOnly(r.Host); host == "" || !isLoopbackHost(host) {
 				authFailures.record(http.StatusForbidden)
-				writeJSONErrorClose(w, http.StatusForbidden, "forbidden host")
+				writeJSONErrorClose(w, r, http.StatusForbidden, "forbidden host")
 				return
 			}
 		}
@@ -917,12 +1000,12 @@ func authMiddleware(next http.Handler) http.Handler {
 		// Authorization headers; ambiguity here is refused outright.
 		if len(r.Header.Values("Authorization")) > 1 {
 			authFailures.record(http.StatusBadRequest)
-			writeJSONErrorClose(w, http.StatusBadRequest, "multiple authorization headers")
+			writeJSONErrorClose(w, r, http.StatusBadRequest, "multiple authorization headers")
 			return
 		}
 		if !clientKeyOK(r.Header.Get("Authorization")) {
 			authFailures.record(http.StatusUnauthorized)
-			writeJSONErrorClose(w, http.StatusUnauthorized, "unauthorized")
+			writeJSONErrorClose(w, r, http.StatusUnauthorized, "unauthorized")
 			return
 		}
 		next.ServeHTTP(w, r)
