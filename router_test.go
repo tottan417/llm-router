@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 )
 
 func TestParseModelFieldStrict(t *testing.T) {
@@ -313,6 +314,14 @@ func TestIPAllowed(t *testing.T) {
 		{"::a9fe:a9fe", dialAllowPrivate, false},
 		{"::1", dialLoopbackOnly, true},
 		{"::1", dialStrict, false},
+		// OCI's legacy metadata address is refused in every mode.
+		{"192.0.0.192", dialStrict, false},
+		{"192.0.0.192", dialAllowPrivate, false},
+		{"192.0.0.192", dialLoopbackOnly, false},
+		// allow_private still refuses "this host" and reserved space.
+		{"0.1.2.3", dialAllowPrivate, false},
+		{"240.1.2.3", dialAllowPrivate, false},
+		{"255.255.255.255", dialAllowPrivate, false},
 	}
 	for _, tc := range cases {
 		ip := net.ParseIP(tc.ip)
@@ -980,6 +989,83 @@ func TestSideEffectFieldsRejected(t *testing.T) {
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("field %s: status = %d, want 400", field, rec.Code)
 		}
+	}
+}
+
+func TestMalformedContentTypeParamsRejected(t *testing.T) {
+	stub := newStub(http.StatusOK)
+	stub.contentType = "application/json; invalid; text/html"
+	defer stub.server.Close()
+	_, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: stub.server.URL, Model: "m"},
+	})
+	rec := postChat(t, h, `{"model":"main","messages":[]}`, "application/json", "")
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502 (malformed CT params must not pass on the media type alone)", rec.Code)
+	}
+}
+
+func TestSanitizeForLogStripsFormatChars(t *testing.T) {
+	got := sanitizeForLog("a\u202eb\u0085c\u009bd\u200b", 32)
+	for _, r := range got {
+		if !unicode.IsPrint(r) {
+			t.Fatalf("sanitizeForLog left non-print rune %U in %q", r, got)
+		}
+	}
+	if strings.Contains(got, "\u202e") || strings.Contains(got, "\u0085") {
+		t.Fatalf("control/format characters survived: %q", got)
+	}
+}
+
+func TestHealthzWithDeclaredBodyCloses(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	req.ContentLength = 1000 // declared, never sent
+	rec := httptest.NewRecorder()
+	healthzHandler(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if got := rec.Header().Get("Connection"); got != "close" {
+		t.Fatalf("Connection = %q, want close (the declared body is never read)", got)
+	}
+}
+
+func TestModelsWithDeclaredBodyCloses(t *testing.T) {
+	_, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: "http://127.0.0.1:1", Model: "m"},
+	})
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.Host = "127.0.0.1:8080"
+	req.ContentLength = 1000
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if got := rec.Header().Get("Connection"); got != "close" {
+		t.Fatalf("Connection = %q, want close", got)
+	}
+}
+
+func TestWriteJSONErrorCloseSkipsHTTP2(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req.ProtoMajor = 2
+	rec := httptest.NewRecorder()
+	writeJSONErrorClose(rec, req, http.StatusUnauthorized, "unauthorized")
+	if got := rec.Header().Get("Connection"); got != "" {
+		t.Fatalf("HTTP/2 rejection carried Connection: %q, want none", got)
+	}
+}
+
+func TestEmptyHostnameUpstreamRejected(t *testing.T) {
+	dir := t.TempDir()
+	good := `{"listen":"127.0.0.1:0","aliases":{"main":{"upstream":"https://:8080","model":"m"}}}`
+	p := filepath.Join(dir, "c.json")
+	if err := os.WriteFile(p, []byte(good), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(p); err == nil {
+		t.Fatal("upstream with an empty hostname was accepted")
 	}
 }
 
