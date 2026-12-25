@@ -61,6 +61,12 @@ const (
 // var so tests can shrink it.
 var upstreamIdleTimeout = 60 * time.Second
 
+// maxUpstreamDuration bounds one whole upstream attempt, however
+// steadily it drips: the idle timeout alone cannot stop an upstream
+// that sends a byte every 59 seconds from holding a relay slot
+// forever. A var so tests can shrink it.
+var maxUpstreamDuration = 15 * time.Minute
+
 // --- upstream dial policy -------------------------------------------------
 
 // dialMode classifies how much of the address space an alias's
@@ -111,8 +117,10 @@ func mustCIDR(s string) *net.IPNet {
 // allowed ranges — fd00:ec2::254 is AWS's IPv6 IMDS endpoint and sits
 // in ULA space, which dialAllowPrivate would otherwise permit.
 var blockedAlways = []*net.IPNet{
-	mustCIDR("64:ff9b::/96"),
-	mustCIDR("64:ff9b:1::/48"),
+	mustCIDR("64:ff9b::/96"),   // NAT64 well-known prefix
+	mustCIDR("64:ff9b:1::/48"), // NAT64 local-use prefix
+	mustCIDR("2002::/16"),      // 6to4 (embeds an IPv4 address)
+	mustCIDR("2001::/32"),      // Teredo (embeds an IPv4 address)
 }
 
 var blockedHosts = []net.IP{
@@ -249,7 +257,6 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 
 func (rt *Router) handleChat(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if r.Method != http.MethodPost {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
@@ -374,7 +381,7 @@ func (rt *Router) tryAlias(w http.ResponseWriter, r *http.Request, alias Alias, 
 	// a silent upstream. (Deriving a new context from the response
 	// afterwards would cancel nothing — cancellation flows from
 	// parent to child, never back up.)
-	ctx, cancel := context.WithCancel(r.Context())
+	ctx, cancel := context.WithTimeout(r.Context(), maxUpstreamDuration)
 	defer cancel()
 	upReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(newBody))
 	if err != nil {
@@ -394,6 +401,12 @@ func (rt *Router) tryAlias(w http.ResponseWriter, r *http.Request, alias Alias, 
 		return 0, true, err
 	}
 	defer resp.Body.Close()
+	// A declared length already over the cap fails here instead of
+	// after streaming megabytes nobody will keep. (Chunked responses
+	// have no declared length; relayBody's counter covers those.)
+	if resp.ContentLength > maxResponseBytes {
+		return resp.StatusCode, true, fmt.Errorf("upstream declared content length %d over cap %d", resp.ContentLength, maxResponseBytes)
+	}
 	if resp.StatusCode >= 500 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 		return resp.StatusCode, true, fmt.Errorf("upstream status %d", resp.StatusCode)
@@ -449,6 +462,12 @@ var responseHeaderAllowlist = []string{
 func relayBody(w http.ResponseWriter, resp *http.Response, timer *time.Timer) error {
 	ctx := resp.Request.Context()
 	rc := http.NewResponseController(w)
+	// The per-chunk write deadlines set below live on the shared
+	// connection: left in place, they would poison the NEXT request
+	// reusing this keep-alive connection (the server's IdleTimeout is
+	// longer than the write deadline, so a reused connection could
+	// inherit an already-expired deadline). Always clear on exit.
+	defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
 	flusher, _ := w.(http.Flusher)
 	buf := make([]byte, 32*1024)
 	var total int64
@@ -584,6 +603,10 @@ func validAliasChars(name string) bool {
 // refuses to start in that state on a non-loopback address.
 func authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Every response from this server, health checks included,
+		// carries nosniff: error and status bodies are JSON and must
+		// never be reinterpreted as something else by a client.
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		if r.URL.Path == "/healthz" {
 			next.ServeHTTP(w, r)
 			return
