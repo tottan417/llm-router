@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Smoke tests run against a candidate alias BEFORE traffic is switched
@@ -108,7 +109,14 @@ func runSmoke(cfg *Config, aliasName string) int {
 		fmt.Printf("smoke: alias %q not found in config\n", aliasName)
 		return 2
 	}
-	client := &http.Client{Timeout: 120 * time.Second}
+	// Smoke talks to the upstream directly, but with exactly the
+	// router's client policy for this alias's dial mode: no proxy
+	// variables, no redirect chasing, and the same post-resolution
+	// dial guard. A plain http.Client would follow a 307/308 and
+	// carry the upstream key and the prompt to whatever destination
+	// the upstream named.
+	client := newUpstreamClient(modeForAlias(alias))
+	client.Timeout = 120 * time.Second
 	failures := 0
 	for _, tc := range smokeCases() {
 		body := map[string]any{}
@@ -151,7 +159,10 @@ func runSmoke(cfg *Config, aliasName string) int {
 		if tc.check(content, parsed) {
 			fmt.Printf("PASS %s\n", tc.name)
 		} else {
-			fmt.Printf("FAIL %s: unexpected response: %.120s\n", tc.name, content)
+			// Model output is untrusted text: print it sanitized, so a
+			// response carrying terminal escape sequences or control
+			// characters cannot rewrite the operator's screen.
+			fmt.Printf("FAIL %s: unexpected response: %s\n", tc.name, sanitizeSnippet(content, 120))
 			failures++
 		}
 	}
@@ -161,6 +172,37 @@ func runSmoke(cfg *Config, aliasName string) int {
 	}
 	fmt.Printf("smoke: all %d passed for alias %q\n", len(smokeCases()), aliasName)
 	return 0
+}
+
+// sanitizeSnippet renders untrusted model output safe for a
+// terminal: control characters (including ESC) are dropped, other
+// whitespace is collapsed to single spaces, and the result is capped
+// at maxRunes runes (not bytes, so multi-byte characters are never
+// split).
+func sanitizeSnippet(s string, maxRunes int) string {
+	var b strings.Builder
+	runes := 0
+	lastSpace := false
+	for _, r := range s {
+		switch {
+		case r == '\n' || r == '\r' || r == '\t' || r == ' ':
+			if !lastSpace && runes > 0 {
+				b.WriteByte(' ')
+				runes++
+				lastSpace = true
+			}
+		case unicode.IsPrint(r):
+			b.WriteRune(r)
+			runes++
+			lastSpace = false
+		default:
+			// control characters and other non-printables: dropped
+		}
+		if runes >= maxRunes {
+			break
+		}
+	}
+	return b.String()
 }
 
 func extractContent(raw map[string]any) string {

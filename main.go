@@ -20,9 +20,12 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -48,6 +51,11 @@ func main() {
 	if err != nil {
 		log.Fatal("config error: ", err)
 	}
+	// A key that is only whitespace, padded, or very short is treated
+	// as a configuration error, not as a weak-but-working key.
+	if key := os.Getenv("ROUTER_API_KEY"); key != "" && (strings.TrimSpace(key) != key || len(key) < 16) {
+		log.Fatal("refusing to start: ROUTER_API_KEY is whitespace, padded, or shorter than 16 characters. Set a long random key or unset it.")
+	}
 	// Fail closed: an unauthenticated relay must never be reachable
 	// from other machines. Binding a non-loopback address without a
 	// router key is a startup error, not a warning. ROUTER_ALLOW_OPEN=1
@@ -57,13 +65,21 @@ func main() {
 			"Set ROUTER_API_KEY, bind 127.0.0.1, or set ROUTER_ALLOW_OPEN=1 if this network is fully trusted.", cfg.Listen)
 	}
 	if os.Getenv("ROUTER_API_KEY") == "" {
-		log.Print("WARNING: ROUTER_API_KEY is not set; the router accepts any caller on this loopback address.")
+		if listenIsLoopback(cfg.Listen) {
+			log.Print("WARNING: ROUTER_API_KEY is not set; the router accepts any caller on this loopback address.")
+		} else {
+			log.Printf("WARNING: ROUTER_API_KEY is not set and ROUTER_ALLOW_OPEN=1: the router accepts ANY caller that can reach %s. This must be a fully trusted, firewalled network.", cfg.Listen)
+		}
 	}
 	rt := NewRouter(cfg)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/chat/completions", rt.handleChat)
 	mux.HandleFunc("/v1/models", rt.handleModels)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
@@ -87,7 +103,47 @@ func main() {
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
 	}()
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	// The listener itself is capped: connections still in their
+	// header phase never reach a handler, so the in-flight semaphore
+	// cannot bound them — the accept queue has to.
+	ln, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
 		log.Fatal(err)
 	}
+	if err := srv.Serve(limitListener{ln, make(chan struct{}, maxListenerConns)}); err != nil && err != http.ErrServerClosed {
+		log.Fatal(err)
+	}
+}
+
+// maxListenerConns bounds simultaneous TCP connections, including
+// ones that never finish sending headers.
+const maxListenerConns = 2048
+
+// limitListener is a net.Listener that releases its slot when the
+// accepted connection closes.
+type limitListener struct {
+	net.Listener
+	sem chan struct{}
+}
+
+func (l limitListener) Accept() (net.Conn, error) {
+	l.sem <- struct{}{}
+	c, err := l.Listener.Accept()
+	if err != nil {
+		<-l.sem
+		return nil, err
+	}
+	return &limitConn{Conn: c, sem: l.sem}, nil
+}
+
+type limitConn struct {
+	net.Conn
+	sem  chan struct{}
+	once sync.Once
+}
+
+func (c *limitConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(func() { <-c.sem })
+	return err
 }

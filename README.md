@@ -40,10 +40,44 @@ change.
   so the router and the upstream can never disagree about which model
   was requested.
 - **No redirect chasing, guarded dialing.** Upstream 30x responses are
-  returned to the caller, never followed. After DNS resolution, dials
-  to link-local addresses (including cloud metadata endpoints) are
-  refused. Only an allowlist of upstream response headers
-  (`Content-Type`, `X-Request-Id`, `Retry-After`) is passed back.
+  returned to the caller, never followed, and environment proxy
+  variables are ignored (a proxy would hide the real destination from
+  the dial guard). Every dial is checked after DNS resolution against
+  the alias's dial mode:
+  - loopback hosts (`localhost`, 127.0.0.0/8, `::1`, IPv4-mapped
+    forms): the dialed IP must be loopback, whatever the name resolves
+    to;
+  - default: public addresses only — private, loopback, CGNAT and
+    link-local resolutions are refused;
+  - `"allow_private": true` on an alias: private/CGNAT addresses are
+    allowed (e.g. a GPU box on the LAN); link-local stays refused for
+    every alias.
+
+  Some destinations are refused in **every** mode: the well-known
+  NAT64 prefixes (`64:ff9b::/96`, `64:ff9b:1::/48` — an embedded
+  address is still the embedded address) and specific metadata
+  endpoints that hide inside otherwise-allowed ranges, such as AWS's
+  IPv6 IMDS `fd00:ec2::254` (ULA, not link-local). Strict mode also
+  refuses 0.0.0.0/8, 198.18.0.0/15 and 240.0.0.0/4. Each dial mode has
+  its own connection pool, so a connection opened under
+  `allow_private` can never be reused by a strict request.
+- **Bounded everything.** Request bodies have a size cap (configurable
+  up to a hard ceiling) and a 30s read deadline; total in-flight
+  requests are capped separately from the relay semaphore, which is
+  taken only after the body is read and validated (slowloris cannot
+  starve it); the listener itself caps simultaneous connections,
+  including ones still in their header phase; upstream streams have a
+  60s idle timeout wired to the request context, a 15-minute overall
+  cap per attempt (a steady drip cannot hold a slot forever), and a
+  64MiB size cap; writes to a stalled client time out per chunk and
+  the deadline is cleared before the connection returns to the
+  keep-alive pool. Only an allowlist of upstream response
+  headers (`Content-Type`, `X-Request-Id`, `Retry-After`) is passed
+  back, success responses are restricted to `application/json` /
+  `text/event-stream`, and chat responses carry
+  `X-Content-Type-Options: nosniff`. The `smoke` subcommand uses the
+  same hardened client as the router and sanitizes model output before
+  printing it.
 - **Request size cap** (`max_body_bytes`) and per-alias **fallback**:
   on a transport error or upstream 5xx, the request is retried once
   against the fallback alias.
@@ -97,3 +131,7 @@ export LLM_UPSTREAM_FAST_API_KEY='...'   # if referenced by api_key_env
   these checks on every push.
 - Unknown fields in the config file are rejected, so a typo such as
   `fallbak` fails at startup instead of silently disabling a fallback.
+  Trailing data after the config JSON is rejected too.
+- `ROUTER_API_KEY` must be at least 16 characters and unpadded;
+  anything weaker is a startup error. Requests carrying more than one
+  `Authorization` header are refused.

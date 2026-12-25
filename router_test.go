@@ -2,12 +2,14 @@ package main
 
 import (
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseModelFieldStrict(t *testing.T) {
@@ -116,15 +118,16 @@ func TestListenIsLoopback(t *testing.T) {
 // upstreamStub records what the router sent and replies with a canned
 // chat completion, plus headers that must NOT all reach the client.
 type upstreamStub struct {
-	server   *httptest.Server
-	lastAuth string
-	lastBody string
-	status   int
-	redirect string
+	server      *httptest.Server
+	lastAuth    string
+	lastBody    string
+	status      int
+	redirect    string
+	contentType string
 }
 
 func newStub(status int) *upstreamStub {
-	s := &upstreamStub{status: status}
+	s := &upstreamStub{status: status, contentType: "application/json"}
 	s.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.lastAuth = r.Header.Get("Authorization")
 		b, _ := io.ReadAll(r.Body)
@@ -134,7 +137,7 @@ func newStub(status int) *upstreamStub {
 			w.WriteHeader(http.StatusFound)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Type", s.contentType)
 		w.Header().Set("X-Request-Id", "req-1")
 		w.Header().Set("Set-Cookie", "session=abc")
 		w.WriteHeader(s.status)
@@ -150,7 +153,7 @@ func routerWith(t *testing.T, aliases map[string]Alias) (*Router, http.Handler) 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/chat/completions", rt.handleChat)
 	mux.HandleFunc("/v1/models", rt.handleModels)
-	return rt, mux
+	return rt, authMiddleware(mux) // same wiring as main()
 }
 
 func postChat(t *testing.T, h http.Handler, body, contentType, auth string) *httptest.ResponseRecorder {
@@ -238,6 +241,284 @@ func TestRedirectNotFollowed(t *testing.T) {
 	}
 	if target.lastBody != "" {
 		t.Error("redirect target received the request; the router followed a redirect")
+	}
+}
+
+func TestIPAllowed(t *testing.T) {
+	cases := []struct {
+		ip   string
+		mode dialMode
+		want bool
+	}{
+		{"127.0.0.1", dialLoopbackOnly, true},
+		{"127.0.0.2", dialLoopbackOnly, true},
+		{"::1", dialLoopbackOnly, true},
+		{"::ffff:127.0.0.1", dialLoopbackOnly, true},
+		{"8.8.8.8", dialLoopbackOnly, false},
+		{"169.254.169.254", dialLoopbackOnly, false},
+		{"169.254.169.254", dialAllowPrivate, false},
+		{"169.254.169.254", dialStrict, false},
+		{"10.0.0.5", dialAllowPrivate, true},
+		{"172.16.0.5", dialAllowPrivate, true},
+		{"192.168.1.1", dialAllowPrivate, true},
+		{"100.64.0.1", dialAllowPrivate, true},
+		{"fd00::1", dialAllowPrivate, true},
+		{"127.0.0.1", dialAllowPrivate, true},
+		{"10.0.0.5", dialStrict, false},
+		{"192.168.1.1", dialStrict, false},
+		{"100.64.0.1", dialStrict, false},
+		{"127.0.0.1", dialStrict, false},
+		{"fd00::1", dialStrict, false},
+		{"fe80::1", dialStrict, false},
+		{"0.0.0.0", dialStrict, false},
+		{"8.8.8.8", dialStrict, true},
+		{"1.1.1.1", dialStrict, true},
+		// Cloud metadata must be refused in EVERY mode: the IPv6 IMDS
+		// address is ULA, not link-local, so range checks alone miss it.
+		{"fd00:ec2::254", dialStrict, false},
+		{"fd00:ec2::254", dialAllowPrivate, false},
+		{"fd00:ec2::254", dialLoopbackOnly, false},
+		// NAT64 well-known prefixes embed an IPv4 address; the
+		// metadata IP in translation is still the metadata IP.
+		{"64:ff9b::a9fe:a9fe", dialStrict, false},
+		{"64:ff9b::a9fe:a9fe", dialAllowPrivate, false},
+		{"64:ff9b:1::a9fe:a9fe", dialStrict, false},
+		{"64:ff9b::808:808", dialStrict, false}, // 8.8.8.8 via NAT64
+		// Reserved / special ranges dialStrict must not touch.
+		{"0.0.0.1", dialStrict, false},
+		{"0.1.2.3", dialStrict, false},
+		{"240.0.0.1", dialStrict, false},
+		{"198.18.0.5", dialStrict, false},
+		// 6to4 and Teredo embed an IPv4 address (here: the metadata
+		// IP) and are refused in every mode, like NAT64.
+		{"2002:a9fe:a9fe::", dialStrict, false},
+		{"2002:a9fe:a9fe::", dialAllowPrivate, false},
+		{"2001:0:a9fe:a9fe::", dialStrict, false},
+		{"2001:0:a9fe:a9fe::", dialAllowPrivate, false},
+	}
+	for _, tc := range cases {
+		ip := net.ParseIP(tc.ip)
+		if got := ipAllowed(ip, tc.mode); got != tc.want {
+			t.Errorf("ipAllowed(%s, %d) = %v, want %v", tc.ip, tc.mode, got, tc.want)
+		}
+	}
+}
+
+func TestSafeAliasForLog(t *testing.T) {
+	if got := safeAliasForLog("main"); got != "main" {
+		t.Errorf("safeAliasForLog(main) = %q", got)
+	}
+	if got := safeAliasForLog("a.b-c_d"); got != "a.b-c_d" {
+		t.Errorf("safeAliasForLog(a.b-c_d) = %q", got)
+	}
+	for _, bad := range []string{"", "a b", "日本語", "a\nb", strings.Repeat("a", 33), "x;rm"} {
+		if got := safeAliasForLog(bad); got != "invalid" {
+			t.Errorf("safeAliasForLog(%q) = %q, want invalid", bad, got)
+		}
+	}
+}
+
+func TestSanitizeSnippet(t *testing.T) {
+	got := sanitizeSnippet("ok\x1b[31mred\x1b[0m\nnext\x07end", 120)
+	if strings.Contains(got, "\x1b") || strings.Contains(got, "\x07") || strings.Contains(got, "\n") {
+		t.Errorf("sanitizeSnippet left control characters: %q", got)
+	}
+	if !strings.Contains(got, "red") || !strings.Contains(got, "next") {
+		t.Errorf("sanitizeSnippet dropped printable text: %q", got)
+	}
+	long := sanitizeSnippet(strings.Repeat("あ", 200), 120)
+	if len([]rune(long)) > 120 {
+		t.Errorf("sanitizeSnippet did not cap runes: %d", len([]rune(long)))
+	}
+}
+
+func TestMultipleAuthorizationHeadersRejected(t *testing.T) {
+	t.Setenv("ROUTER_API_KEY", "0123456789abcdef")
+	h := authMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.Header.Add("Authorization", "Bearer 0123456789abcdef")
+	req.Header.Add("Authorization", "Bearer 0123456789abcdef")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400 for duplicate Authorization headers", rec.Code)
+	}
+}
+
+func TestSemaphoreFullReturns503(t *testing.T) {
+	stub := newStub(http.StatusOK)
+	defer stub.server.Close()
+	rt, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: stub.server.URL, Model: "m"},
+	})
+	for i := 0; i < maxConcurrentChats; i++ {
+		rt.sem <- struct{}{}
+	}
+	rec := postChat(t, h, `{"model":"main","messages":[]}`, "application/json", "")
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("status = %d, want 503 when the relay semaphore is full", rec.Code)
+	}
+}
+
+func TestUpstreamContentTypeGate(t *testing.T) {
+	stub := newStub(http.StatusOK)
+	stub.contentType = "text/html"
+	defer stub.server.Close()
+	_, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: stub.server.URL, Model: "m"},
+	})
+	rec := postChat(t, h, `{"model":"main","messages":[]}`, "application/json", "")
+	if rec.Code != http.StatusBadGateway {
+		t.Errorf("status = %d, want 502 when upstream returns text/html", rec.Code)
+	}
+	if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Error("chat responses must carry X-Content-Type-Options: nosniff")
+	}
+}
+
+func TestConfigTrailingDataRejected(t *testing.T) {
+	base := `{"aliases":{"main":{"upstream":"http://127.0.0.1:9000","model":"m"}}}`
+	for _, suffix := range []string{" {}", " garbage", "\n{}", "}", "]"} {
+		if _, err := LoadConfig(writeConfig(t, base+suffix)); err == nil {
+			t.Errorf("trailing data %q accepted", suffix)
+		}
+	}
+	if _, err := LoadConfig(writeConfig(t, base+"\n")); err != nil {
+		t.Errorf("trailing newline rejected: %v", err)
+	}
+}
+
+func TestConfigBarePrefixAndBadAliasName(t *testing.T) {
+	bare := `{"aliases":{"main":{"upstream":"https://api.example.com","model":"m","api_key_env":"LLM_UPSTREAM_"}}}`
+	if _, err := LoadConfig(writeConfig(t, bare)); err == nil {
+		t.Error("api_key_env equal to the bare prefix accepted")
+	}
+	badName := `{"aliases":{"bad name!":{"upstream":"http://127.0.0.1:9000","model":"m"}}}`
+	if _, err := LoadConfig(writeConfig(t, badName)); err == nil {
+		t.Error("alias name with illegal characters accepted")
+	}
+}
+
+func TestParseModelFieldTrailingData(t *testing.T) {
+	if _, err := parseModelField([]byte(`{"model":"main"} {"x":1}`)); err == nil {
+		t.Error("trailing JSON object accepted")
+	}
+	if _, err := parseModelField([]byte("{\"model\":\"main\"}  \n")); err != nil {
+		t.Errorf("trailing whitespace rejected: %v", err)
+	}
+}
+
+func TestClientsSeparatedByMode(t *testing.T) {
+	rt, _ := routerWith(t, map[string]Alias{
+		"main": {Upstream: "http://127.0.0.1:9000", Model: "m"},
+	})
+	if rt.clientFor(dialStrict) == rt.clientFor(dialAllowPrivate) {
+		t.Error("dial modes share one client/transport: idle connections could cross modes")
+	}
+	if rt.clientFor(dialStrict) != rt.clientFor(dialStrict) {
+		t.Error("clientFor is not stable for a mode")
+	}
+}
+
+func TestIdleTimeoutAbortsSilentUpstream(t *testing.T) {
+	old := upstreamIdleTimeout
+	upstreamIdleTimeout = 300 * time.Millisecond
+	defer func() { upstreamIdleTimeout = old }()
+
+	hang := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: {\"partial\""))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done() // headers sent, then silence forever
+	}))
+	defer hang.Close()
+	_, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: hang.URL, Model: "m"},
+	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		postChat(t, h, `{"model":"main","messages":[]}`, "application/json", "")
+	}()
+	select {
+	case <-done:
+		// The relay aborted on the idle timeout instead of hanging.
+	case <-time.After(5 * time.Second):
+		t.Fatal("relay did not abort: idle timeout is not wired to the request context")
+	}
+}
+
+func TestSlowDripUpstreamHitsOverallDeadline(t *testing.T) {
+	oldIdle, oldMax := upstreamIdleTimeout, maxUpstreamDuration
+	upstreamIdleTimeout = 10 * time.Second // idle never fires: bytes keep coming
+	maxUpstreamDuration = 300 * time.Millisecond
+	defer func() { upstreamIdleTimeout, maxUpstreamDuration = oldIdle, oldMax }()
+
+	drip := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		f, _ := w.(http.Flusher)
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			default:
+			}
+			_, err := w.Write([]byte("x"))
+			if err != nil {
+				return
+			}
+			if f != nil {
+				f.Flush()
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}))
+	defer drip.Close()
+	_, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: drip.URL, Model: "m"},
+	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		postChat(t, h, `{"model":"main","messages":[]}`, "application/json", "")
+	}()
+	select {
+	case <-done:
+		// The overall deadline ended the relay despite the steady drip.
+	case <-time.After(5 * time.Second):
+		t.Fatal("slow-drip upstream was not cut off by the overall deadline")
+	}
+}
+
+func TestInflightFullReturns503(t *testing.T) {
+	stub := newStub(http.StatusOK)
+	defer stub.server.Close()
+	rt, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: stub.server.URL, Model: "m"},
+	})
+	for i := 0; i < maxInflightRequests; i++ {
+		rt.inflight <- struct{}{}
+	}
+	rec := postChat(t, h, `{"model":"main","messages":[]}`, "application/json", "")
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("status = %d, want 503 when the in-flight cap is full", rec.Code)
+	}
+}
+
+func TestConfigMaxBodyCeiling(t *testing.T) {
+	tooBig := `{"max_body_bytes":104857600,"aliases":{"main":{"upstream":"http://127.0.0.1:9000","model":"m"}}}`
+	if _, err := LoadConfig(writeConfig(t, tooBig)); err == nil {
+		t.Error("max_body_bytes above the ceiling accepted")
+	}
+	negative := `{"max_body_bytes":-1,"aliases":{"main":{"upstream":"http://127.0.0.1:9000","model":"m"}}}`
+	if _, err := LoadConfig(writeConfig(t, negative)); err == nil {
+		t.Error("negative max_body_bytes accepted")
 	}
 }
 

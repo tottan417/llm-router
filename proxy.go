@@ -1,7 +1,14 @@
+// proxy.go is the relay core of llm-router. It exists for one reason:
+// the caller's "model" is an alias, never a real model name. The router
+// looks the alias up in its allowlist config, rewrites the body's model
+// field to the alias's real upstream model, attaches that upstream's own
+// key, and streams the response back. Nothing else about the request is
+// interpreted.
 package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
@@ -11,86 +18,503 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"syscall"
 	"time"
 )
 
-// constantTimeEqual compares two secrets without leaking length or
-// prefix information through timing.
-func constantTimeEqual(a, b string) bool {
-	ha := sha256.Sum256([]byte(a))
-	hb := sha256.Sum256([]byte(b))
-	return subtle.ConstantTimeCompare(ha[:], hb[:]) == 1
+type Router struct {
+	cfg      *Config
+	clients  map[dialMode]*http.Client // one transport per dial mode (see newUpstreamClient)
+	sem      chan struct{}             // bounds concurrent upstream relays
+	inflight chan struct{}             // bounds concurrent requests, body read included
+}
+
+func (rt *Router) clientFor(mode dialMode) *http.Client {
+	return rt.clients[mode]
+}
+
+const (
+	// maxConcurrentChats bounds relays in flight. It is acquired only
+	// after the request body has been read and validated: a semaphore
+	// taken before the read could be exhausted by slowloris-style
+	// clients that never finish sending their body.
+	maxConcurrentChats = 128
+	// maxInflightRequests bounds requests being handled at all,
+	// including ones still uploading their body, so mass slow uploads
+	// cannot grow memory without limit either.
+	maxInflightRequests = 1024
+	// bodyReadDeadline bounds how long a client may take to deliver
+	// its request body.
+	bodyReadDeadline = 30 * time.Second
+	// clientWriteTimeout bounds each write to the downstream client,
+	// refreshed per chunk, so a stalled reader cannot hold a relay
+	// open forever.
+	clientWriteTimeout = 60 * time.Second
+	// maxResponseBytes caps a single upstream response relay.
+	maxResponseBytes = 64 << 20
+)
+
+// upstreamIdleTimeout bounds silence on an upstream response body:
+// headers arriving is not enough, the body must keep moving. It is a
+// var so tests can shrink it.
+var upstreamIdleTimeout = 60 * time.Second
+
+// maxUpstreamDuration bounds one whole upstream attempt, however
+// steadily it drips: the idle timeout alone cannot stop an upstream
+// that sends a byte every 59 seconds from holding a relay slot
+// forever. A var so tests can shrink it.
+var maxUpstreamDuration = 15 * time.Minute
+
+// --- upstream dial policy -------------------------------------------------
+
+// dialMode classifies how much of the address space an alias's
+// upstream may resolve to. It travels with the request context and is
+// enforced after DNS resolution, on the exact IP being dialed, so DNS
+// answers (or /etc/hosts entries) cannot smuggle a configured name to
+// a destination class it was never approved for.
+type dialMode int
+
+const (
+	// dialStrict: public addresses only. A hostname that resolves to
+	// a private, loopback or otherwise special address is refused —
+	// that is either a misconfiguration or a rebinding attempt.
+	dialStrict dialMode = iota
+	// dialAllowPrivate: the operator opted this alias in via
+	// allow_private (e.g. a GPU box on the LAN). Private and CGNAT
+	// ranges are allowed; link-local (cloud metadata) never is.
+	dialAllowPrivate
+	// dialLoopbackOnly: the configured host denotes this machine
+	// ("localhost", 127.0.0.0/8, ::1, IPv4-mapped forms). Whatever the
+	// name resolves to, the dialed IP must be loopback.
+	dialLoopbackOnly
+)
+
+func modeForAlias(a Alias) dialMode {
+	u, err := parseUpstream(a.Upstream)
+	if err == nil && isLoopbackHost(u.Hostname()) {
+		return dialLoopbackOnly
+	}
+	if a.AllowPrivate {
+		return dialAllowPrivate
+	}
+	return dialStrict
+}
+
+func mustCIDR(s string) *net.IPNet {
+	_, n, err := net.ParseCIDR(s)
+	if err != nil {
+		panic(err)
+	}
+	return n
+}
+
+// blockedAlways applies to every dial mode: well-known NAT64
+// prefixes (an address such as 64:ff9b::169.254.169.254 is just the
+// metadata IP wearing a translation costume, so no mode may dial
+// them) and specific metadata addresses that hide inside otherwise
+// allowed ranges — fd00:ec2::254 is AWS's IPv6 IMDS endpoint and sits
+// in ULA space, which dialAllowPrivate would otherwise permit.
+var blockedAlways = []*net.IPNet{
+	mustCIDR("64:ff9b::/96"),   // NAT64 well-known prefix
+	mustCIDR("64:ff9b:1::/48"), // NAT64 local-use prefix
+	mustCIDR("2002::/16"),      // 6to4 (embeds an IPv4 address)
+	mustCIDR("2001::/32"),      // Teredo (embeds an IPv4 address)
+}
+
+var blockedHosts = []net.IP{
+	net.ParseIP("fd00:ec2::254"), // AWS IMDS over IPv6
+}
+
+// strictExtra lists ranges dialStrict refuses on top of the generic
+// not-loopback / not-private / not-link-local checks: the rest of
+// 0.0.0.0/8, CGNAT, benchmarking and reserved space.
+var strictExtra = []*net.IPNet{
+	mustCIDR("0.0.0.0/8"),
+	mustCIDR("100.64.0.0/10"),
+	mustCIDR("198.18.0.0/15"),
+	mustCIDR("240.0.0.0/4"),
+}
+
+func inAny(ip net.IP, nets []*net.IPNet) bool {
+	for _, n := range nets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// ipAllowed is the pure policy behind the dial guard.
+func ipAllowed(ip net.IP, mode dialMode) bool {
+	if ip == nil {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	for _, h := range blockedHosts {
+		if ip.Equal(h) {
+			return false
+		}
+	}
+	if inAny(ip, blockedAlways) {
+		return false
+	}
+	switch mode {
+	case dialLoopbackOnly:
+		return ip.IsLoopback()
+	case dialAllowPrivate:
+		return !ip.IsLinkLocalUnicast() && !ip.IsLinkLocalMulticast() &&
+			!ip.IsUnspecified() && !ip.IsMulticast()
+	default: // dialStrict
+		return !ip.IsLoopback() && !ip.IsPrivate() &&
+			!ip.IsLinkLocalUnicast() && !ip.IsLinkLocalMulticast() &&
+			!ip.IsUnspecified() && !ip.IsMulticast() &&
+			!inAny(ip, strictExtra)
+	}
+}
+
+func checkDialIP(address string, mode dialMode) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	if !ipAllowed(net.ParseIP(host), mode) {
+		return fmt.Errorf("dial: destination %s not allowed for this upstream", host)
+	}
+	return nil
+}
+
+// dialContextFor returns a DialContext that enforces one fixed dial
+// mode after resolution.
+func dialContextFor(mode dialMode) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		d := &net.Dialer{
+			Timeout: 30 * time.Second,
+			Control: func(network, address string, c syscall.RawConn) error {
+				return checkDialIP(address, mode)
+			},
+		}
+		return d.DialContext(ctx, network, addr)
+	}
+}
+
+// newUpstreamClient builds the HTTP client for one dial mode (the
+// router keeps one per mode; smoke builds the one for its alias):
+//
+//   - Proxy is nil. Environment proxy variables would route the
+//     connection through an intermediary whose address is all the dial
+//     guard could see, defeating the destination checks.
+//   - Redirects are never followed. A 30x from an upstream would carry
+//     the request (and, for 307/308, the body and the upstream key) to
+//     a destination outside the configured allowlist.
+//   - The transport is per-mode because http.Transport pools idle
+//     connections by (scheme, host, port) only: a connection dialed
+//     under dialAllowPrivate could otherwise be silently reused by a
+//     dialStrict request to the same host, skipping the dial guard
+//     entirely.
+func newUpstreamClient(mode dialMode) *http.Client {
+	tr := &http.Transport{
+		Proxy:                 nil,
+		DialContext:           dialContextFor(mode),
+		MaxIdleConns:          32,
+		IdleConnTimeout:       90 * time.Second,
+		ResponseHeaderTimeout: 120 * time.Second,
+	}
+	return &http.Client{
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+func NewRouter(cfg *Config) *Router {
+	return &Router{
+		cfg: cfg,
+		clients: map[dialMode]*http.Client{
+			dialStrict:       newUpstreamClient(dialStrict),
+			dialAllowPrivate: newUpstreamClient(dialAllowPrivate),
+			dialLoopbackOnly: newUpstreamClient(dialLoopbackOnly),
+		},
+		sem:      make(chan struct{}, maxConcurrentChats),
+		inflight: make(chan struct{}, maxInflightRequests),
+	}
+}
+
+// --- request handling -----------------------------------------------------
+
+// writeJSONError answers with a JSON body AND an application/json
+// content type (http.Error would label the same body text/plain,
+// which strict clients reject).
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+
+func (rt *Router) handleChat(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	// Bound total in-flight requests (including slow body uploads)
+	// separately from the relay semaphore below.
+	select {
+	case rt.inflight <- struct{}{}:
+		defer func() { <-rt.inflight }()
+	default:
+		writeJSONError(w, http.StatusServiceUnavailable, "too many concurrent requests")
+		return
+	}
+	mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mt != "application/json" {
+		writeJSONError(w, http.StatusUnsupportedMediaType, "content type must be application/json")
+		return
+	}
+	// Bound the body read itself so a client that never finishes
+	// sending cannot hold this handler (or, later, a semaphore slot)
+	// open indefinitely.
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(bodyReadDeadline))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, rt.cfg.MaxBodyBytes))
+	_ = rc.SetReadDeadline(time.Time{})
+	if err != nil {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "request body too large or unreadable")
+		return
+	}
+	aliasName, err := parseModelField(body)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid request body")
+		log.Printf("chat alias=invalid status=400 ms=%d", time.Since(start).Milliseconds())
+		return
+	}
+	alias, ok := rt.cfg.Aliases[aliasName]
+	if !ok {
+		writeJSONError(w, http.StatusBadRequest, "unknown model alias")
+		log.Printf("chat alias=%s status=400 ms=%d", safeAliasForLog(aliasName), time.Since(start).Milliseconds())
+		return
+	}
+	// The semaphore guards the upstream relay only, and is taken now
+	// that the request is fully read and validated.
+	select {
+	case rt.sem <- struct{}{}:
+		defer func() { <-rt.sem }()
+	default:
+		writeJSONError(w, http.StatusServiceUnavailable, "too many concurrent requests")
+		return
+	}
+	// Attempt order: the alias itself, then its fallback (one level).
+	attempts := []struct {
+		name  string
+		alias Alias
+	}{{aliasName, alias}}
+	if alias.Fallback != "" {
+		attempts = append(attempts, struct {
+			name  string
+			alias Alias
+		}{alias.Fallback, rt.cfg.Aliases[alias.Fallback]})
+	}
+	used := ""
+	lastStatus := 0
+	for i, at := range attempts {
+		status, retryable, err := rt.tryAlias(w, r, at.alias, body)
+		lastStatus = status
+		if err == nil {
+			used = at.name
+			break
+		}
+		log.Printf("upstream alias=%s attempt=%d failed: %v", at.name, i+1, err)
+		if !retryable {
+			break
+		}
+	}
+	if used == "" {
+		// If headers were already sent by a failed streaming attempt,
+		// this write is a no-op; the client sees the stream end.
+		writeJSONError(w, http.StatusBadGateway, "upstream unavailable")
+		lastStatus = http.StatusBadGateway
+	}
+	// Bodies and headers (which may carry keys) are never logged.
+	log.Printf("chat alias=%s used=%s status=%d ms=%d", safeAliasForLog(aliasName), used, lastStatus, time.Since(start).Milliseconds())
+}
+
+func (rt *Router) handleModels(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	type modelEntry struct {
+		ID      string `json:"id"`
+		Object  string `json:"object"`
+		Created int64  `json:"created"`
+		OwnedBy string `json:"owned_by"`
+	}
+	resp := struct {
+		Object string       `json:"object"`
+		Data   []modelEntry `json:"data"`
+	}{Object: "list"}
+	for _, name := range rt.cfg.AliasNames() {
+		resp.Data = append(resp.Data, modelEntry{ID: name, Object: "model", OwnedBy: "llm-router"})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// tryAlias sends the request to one alias's upstream and, on a 2xx-4xx
+// response, streams it back. It reports whether a failure is worth
+// retrying against the fallback (transport errors, response timeouts
+// and upstream 5xx are; a response already streaming to the client is
+// not, because bytes may already have reached the caller).
+func (rt *Router) tryAlias(w http.ResponseWriter, r *http.Request, alias Alias, body []byte) (int, bool, error) {
+	newBody, err := rewriteModel(body, alias.Model)
+	if err != nil {
+		return 0, false, fmt.Errorf("rewrite body: %w", err)
+	}
+	url := strings.TrimSuffix(alias.Upstream, "/") + "/v1/chat/completions"
+	// The cancellable context is created BEFORE the request, and the
+	// request is built with it: the idle timer in relayBody cancels
+	// this exact context, which is what aborts a body Read blocked on
+	// a silent upstream. (Deriving a new context from the response
+	// afterwards would cancel nothing — cancellation flows from
+	// parent to child, never back up.)
+	ctx, cancel := context.WithTimeout(r.Context(), maxUpstreamDuration)
+	defer cancel()
+	upReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(newBody))
+	if err != nil {
+		return 0, false, err
+	}
+	upReq.Header.Set("Content-Type", "application/json")
+	upReq.Header.Set("Accept", r.Header.Get("Accept"))
+	// The upstream gets its own key from the environment — never the
+	// client's router key, and never anything from the incoming headers.
+	if alias.APIKeyEnv != "" {
+		if key := os.Getenv(alias.APIKeyEnv); key != "" {
+			upReq.Header.Set("Authorization", "Bearer "+key)
+		}
+	}
+	resp, err := rt.clientFor(modeForAlias(alias)).Do(upReq)
+	if err != nil {
+		return 0, true, err
+	}
+	defer resp.Body.Close()
+	// A declared length already over the cap fails here instead of
+	// after streaming megabytes nobody will keep. (Chunked responses
+	// have no declared length; relayBody's counter covers those.)
+	if resp.ContentLength > maxResponseBytes {
+		return resp.StatusCode, true, fmt.Errorf("upstream declared content length %d over cap %d", resp.ContentLength, maxResponseBytes)
+	}
+	if resp.StatusCode >= 500 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+		return resp.StatusCode, true, fmt.Errorf("upstream status %d", resp.StatusCode)
+	}
+	// On a success response, only the two media types a chat API
+	// legitimately returns are relayed. Anything else (an HTML error
+	// page from a middlebox, an SVG, ...) is an upstream failure, not
+	// content for the client. Error and redirect statuses are passed
+	// through as-is: a 30x is the client's to see (it is never
+	// followed), and error bodies ride under the header allowlist and
+	// nosniff.
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		mt, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+		if mt != "application/json" && mt != "text/event-stream" {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+			return resp.StatusCode, true, fmt.Errorf("upstream returned unexpected content type %q", mt)
+		}
+	}
+	// Only a small allowlist of upstream response headers is passed
+	// back. Everything else (Set-Cookie, CORS and security headers the
+	// upstream chose for itself, headers named by a Connection token,
+	// ...) stays between the router and the upstream.
+	for _, k := range responseHeaderAllowlist {
+		for _, v := range resp.Header.Values(k) {
+			w.Header().Add(k, v)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	// From here the upstream body must keep moving: the timer cancels
+	// the request context created above, and relayBody resets it on
+	// every chunk read.
+	timer := time.AfterFunc(upstreamIdleTimeout, cancel)
+	defer timer.Stop()
+	if err := relayBody(w, resp, timer); err != nil {
+		// The status (and possibly bytes) already went out; a fallback
+		// cannot take them back, so this failure is final.
+		return resp.StatusCode, false, err
+	}
+	return resp.StatusCode, false, nil
 }
 
 var responseHeaderAllowlist = []string{
 	"Content-Type", "X-Request-Id", "Retry-After",
 }
 
-type Router struct {
-	cfg    *Config
-	client *http.Client
-	sem    chan struct{} // bounds concurrent chat relays
+// relayBody streams an upstream response body to the client with two
+// guards a plain io.Copy does not have: the upstream must keep
+// producing bytes (the caller owns an idle timer that cancels the
+// request context, aborting a Read blocked on a silent body; this
+// function resets that timer on every chunk), each write to the
+// client gets a fresh write deadline, and the total relayed size is
+// capped.
+func relayBody(w http.ResponseWriter, resp *http.Response, timer *time.Timer) error {
+	ctx := resp.Request.Context()
+	rc := http.NewResponseController(w)
+	// The per-chunk write deadlines set below live on the shared
+	// connection: left in place, they would poison the NEXT request
+	// reusing this keep-alive connection (the server's IdleTimeout is
+	// longer than the write deadline, so a reused connection could
+	// inherit an already-expired deadline). Always clear on exit.
+	defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
+	flusher, _ := w.(http.Flusher)
+	buf := make([]byte, 32*1024)
+	var total int64
+	for {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("upstream stream stalled or aborted: %w", ctx.Err())
+		default:
+		}
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			timer.Reset(upstreamIdleTimeout)
+			total += int64(n)
+			if total > maxResponseBytes {
+				return fmt.Errorf("upstream response exceeds %d bytes", maxResponseBytes)
+			}
+			_ = rc.SetWriteDeadline(time.Now().Add(clientWriteTimeout))
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return werr
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if rerr == io.EOF {
+			return nil
+		}
+		if rerr != nil {
+			return rerr
+		}
+	}
 }
 
-const maxConcurrentChats = 128
-
-// dialGuard runs after DNS resolution, on the exact IP being dialed,
-// and refuses destinations a configured hostname must never reach:
-// link-local addresses (which include cloud metadata endpoints such
-// as 169.254.169.254) and the unspecified address. Loopback stays
-// allowed: local upstreams are a supported configuration.
-func dialGuard(network, address string, c syscall.RawConn) error {
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		return err
-	}
-	ip := net.ParseIP(host)
-	if ip == nil {
-		return fmt.Errorf("dial: unparseable address %q", address)
-	}
-	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
-		return fmt.Errorf("dial: refusing link-local/unspecified destination %s", host)
-	}
-	return nil
-}
-
-func NewRouter(cfg *Config) *Router {
-	dialer := &net.Dialer{
-		Timeout: 30 * time.Second,
-		Control: dialGuard,
-	}
-	tr := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           dialer.DialContext,
-		MaxIdleConns:          32,
-		IdleConnTimeout:       90 * time.Second,
-		ResponseHeaderTimeout: 120 * time.Second,
-	}
-	client := &http.Client{
-		Transport: tr,
-		// A proxy must never chase redirects: a 30x from an upstream
-		// would carry the request (and, for 307/308, the body and the
-		// upstream key) to a destination outside the configured
-		// allowlist. Hand the 30x back to the caller instead.
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	return &Router{cfg: cfg, client: client, sem: make(chan struct{}, maxConcurrentChats)}
-}
-
-// rewriteModel swaps the "model" field of a chat request body for the
-// upstream model name. All other fields pass through byte-identical.
+// rewriteModel returns body with the top-level "model" value replaced.
+// Every other field is preserved; the body is re-marshalled from a map,
+// so key order may change (JSON semantics do not depend on it).
 func rewriteModel(body []byte, model string) ([]byte, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(body, &fields); err != nil {
-		return nil, fmt.Errorf("request body is not a JSON object")
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(body, &m); err != nil {
+		return nil, err
 	}
-	m, _ := json.Marshal(model)
-	fields["model"] = m
-	return json.Marshal(fields)
+	raw, err := json.Marshal(model)
+	if err != nil {
+		return nil, err
+	}
+	m["model"] = raw
+	return json.Marshal(m)
 }
 
 // parseModelField extracts the "model" value with strict key rules.
@@ -98,8 +522,9 @@ func rewriteModel(body []byte, model string) ([]byte, error) {
 // repeated key silently override earlier ones, so a body such as
 // {"model":"main","Model":"other"} could make this router and the
 // upstream disagree about which model was requested. Reject those
-// shapes instead of guessing: any duplicated top-level key, and any
-// case-variant of "model", is an error.
+// shapes instead of guessing: any duplicated top-level key, any
+// case-variant of "model", and any trailing data after the object is
+// an error.
 func parseModelField(body []byte) (string, error) {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	t, err := dec.Token()
@@ -136,6 +561,12 @@ func parseModelField(body []byte) (string, error) {
 			modelSeen = true
 		}
 	}
+	if _, err := dec.Token(); err != nil { // closing '}'
+		return "", fmt.Errorf("body is not valid JSON")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return "", fmt.Errorf("trailing data after JSON object")
+	}
 	if !modelSeen {
 		return "", fmt.Errorf("model is missing")
 	}
@@ -147,173 +578,71 @@ func parseModelField(body []byte) (string, error) {
 // secrets or kilobytes of junk, so anything that is not a short,
 // plain alias token is logged as a fixed placeholder.
 func safeAliasForLog(name string) string {
-	if len(name) == 0 || len(name) > 32 {
+	if len(name) == 0 || len(name) > 32 || !validAliasChars(name) {
 		return "invalid"
-	}
-	for _, ch := range name {
-		ok := ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' ||
-			ch == '.' || ch == '_' || ch == '-'
-		if !ok {
-			return "invalid"
-		}
 	}
 	return name
 }
 
-// tryAlias performs one upstream call and streams the response back.
-// It returns false without writing anything if the attempt failed in a
-// way that makes a fallback retry worthwhile (transport error or 5xx).
-func (rt *Router) tryAlias(w http.ResponseWriter, r *http.Request, name string, a Alias, body []byte) bool {
-	upstreamBody, err := rewriteModel(body, a.Model)
-	if err != nil {
-		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
-		return true // handled; do not fall back on a client error
-	}
-	url := strings.TrimSuffix(a.Upstream, "/") + "/v1/chat/completions"
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, url, bytes.NewReader(upstreamBody))
-	if err != nil {
-		log.Printf("alias=%s build request: %v", name, err)
-		return false
-	}
-	req.Header.Set("Content-Type", "application/json")
-	// Never forward the client's router key upstream. If the alias has
-	// its own upstream key, attach that one instead.
-	if key := a.UpstreamKey(); key != "" {
-		req.Header.Set("Authorization", "Bearer "+key)
-	}
-	resp, err := rt.client.Do(req)
-	if err != nil {
-		log.Printf("alias=%s upstream error: %v", name, err)
-		return false
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 500 {
-		// Drain a little so the connection can be reused, then let the
-		// caller decide on the fallback.
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		log.Printf("alias=%s upstream status=%d", name, resp.StatusCode)
-		return false
-	}
-	// Only a small allowlist of upstream response headers is passed
-	// back. Everything else (Set-Cookie, CORS and security headers the
-	// upstream chose for itself, headers named by a Connection token,
-	// ...) stays between the router and the upstream.
-	for _, k := range responseHeaderAllowlist {
-		for _, v := range resp.Header.Values(k) {
-			w.Header().Add(k, v)
+// validAliasChars is the alias-name alphabet, shared by config
+// validation (operator-chosen names) and log sanitizing (client-
+// supplied names).
+func validAliasChars(name string) bool {
+	for _, ch := range name {
+		ok := ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' ||
+			ch == '.' || ch == '_' || ch == '-'
+		if !ok {
+			return false
 		}
 	}
-	w.WriteHeader(resp.StatusCode)
-	flushCopy(w, resp.Body)
-	return true
+	return len(name) > 0
 }
 
-// flushCopy streams the body, flushing after every chunk so SSE tokens
-// reach the client as they arrive instead of in buffered blocks.
-func flushCopy(w http.ResponseWriter, body io.Reader) {
-	fl, _ := w.(http.Flusher)
-	buf := make([]byte, 4096)
-	for {
-		n, err := body.Read(buf)
-		if n > 0 {
-			if _, werr := w.Write(buf[:n]); werr != nil {
-				return
-			}
-			if fl != nil {
-				fl.Flush()
-			}
-		}
-		if err != nil {
-			return
-		}
-	}
-}
-
-func (rt *Router) handleChat(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
-	if r.Method != http.MethodPost {
-		http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
-		return
-	}
-	mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || mt != "application/json" {
-		http.Error(w, `{"error":"content type must be application/json"}`, http.StatusUnsupportedMediaType)
-		return
-	}
-	select {
-	case rt.sem <- struct{}{}:
-		defer func() { <-rt.sem }()
-	default:
-		http.Error(w, `{"error":"too many concurrent requests"}`, http.StatusServiceUnavailable)
-		return
-	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, rt.cfg.MaxBodyBytes))
-	if err != nil {
-		http.Error(w, `{"error":"request body too large or unreadable"}`, http.StatusRequestEntityTooLarge)
-		return
-	}
-	aliasName, err := parseModelField(body)
-	if err != nil {
-		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
-		log.Printf("chat alias=invalid status=400 ms=%d", time.Since(start).Milliseconds())
-		return
-	}
-	alias, ok := rt.cfg.Aliases[aliasName]
-	if !ok {
-		http.Error(w, `{"error":"unknown model alias"}`, http.StatusBadRequest)
-		log.Printf("chat alias=%s status=400 ms=%d", safeAliasForLog(aliasName), time.Since(start).Milliseconds())
-		return
-	}
-	used := aliasName
-	if !rt.tryAlias(w, r, aliasName, alias, body) {
-		if alias.Fallback != "" {
-			fb := rt.cfg.Aliases[alias.Fallback]
-			used = alias.Fallback
-			if !rt.tryAlias(w, r, alias.Fallback, fb, body) {
-				http.Error(w, `{"error":"upstream unavailable"}`, http.StatusBadGateway)
-			}
-		} else {
-			http.Error(w, `{"error":"upstream unavailable"}`, http.StatusBadGateway)
-		}
-	}
-	// Note: status here is the router-level outcome; per-alias upstream
-	// statuses are logged inside tryAlias. Bodies and headers (which may
-	// carry keys) are never logged.
-	log.Printf("chat alias=%s used=%s ms=%d", safeAliasForLog(aliasName), used, time.Since(start).Milliseconds())
-}
-
-func (rt *Router) handleModels(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
-		return
-	}
-	type modelObj struct {
-		ID      string `json:"id"`
-		Object  string `json:"object"`
-		Created int64  `json:"created"`
-		OwnedBy string `json:"owned_by"`
-	}
-	out := struct {
-		Object string     `json:"object"`
-		Data   []modelObj `json:"data"`
-	}{Object: "list"}
-	for _, n := range rt.cfg.AliasNames() {
-		out.Data = append(out.Data, modelObj{ID: n, Object: "model", Created: 0, OwnedBy: "llm-router"})
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(out)
-}
-
+// authMiddleware enforces ROUTER_API_KEY on everything except
+// /healthz. When the env var is unset the router is open — main()
+// refuses to start in that state on a non-loopback address.
 func authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Every response from this server, health checks included,
+		// carries nosniff: error and status bodies are JSON and must
+		// never be reinterpreted as something else by a client.
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		if r.URL.Path == "/healthz" {
 			next.ServeHTTP(w, r)
 			return
 		}
+		// Header.Get would silently use the first of several
+		// Authorization headers; ambiguity here is refused outright.
+		if len(r.Header.Values("Authorization")) > 1 {
+			writeJSONError(w, http.StatusBadRequest, "multiple authorization headers")
+			return
+		}
 		if !clientKeyOK(r.Header.Get("Authorization")) {
-			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// clientKeyOK compares the presented Bearer key with ROUTER_API_KEY in
+// constant time (both sides are hashed first, so the comparison does
+// not leak length or prefix information through timing).
+func clientKeyOK(rAuth string) bool {
+	want := os.Getenv("ROUTER_API_KEY")
+	if want == "" {
+		return true
+	}
+	// The "Bearer " scheme is mandatory; a bare key is not accepted.
+	got, ok := strings.CutPrefix(rAuth, "Bearer ")
+	if !ok {
+		return false
+	}
+	return constantTimeEqual(got, want)
+}
+
+func constantTimeEqual(a, b string) bool {
+	ha := sha256.Sum256([]byte(a))
+	hb := sha256.Sum256([]byte(b))
+	return subtle.ConstantTimeCompare(ha[:], hb[:]) == 1
 }

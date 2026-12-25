@@ -6,8 +6,10 @@ COPY go.mod ./
 COPY *.go ./
 RUN CGO_ENABLED=0 go build -trimpath -o /llm-router .
 
-FROM alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
-RUN adduser -D -H router
+FROM alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2
+# The runtime image ships without CA certificates; without them every
+# https:// upstream fails TLS verification.
+RUN apk add --no-cache ca-certificates && adduser -D -H router
 COPY --from=build /llm-router /usr/local/bin/llm-router
 WORKDIR /app
 USER router
