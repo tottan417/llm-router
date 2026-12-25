@@ -167,6 +167,22 @@ func (a Alias) UpstreamKey() string {
 	return os.Getenv(a.APIKeyEnv)
 }
 
+// MissingKeyEnv lists "alias (ENV_VAR)" for every alias whose
+// api_key_env names a variable that is unset or empty in this
+// process. Such an alias would call its upstream with no key at all —
+// almost always an environment typo — so startup warns about it
+// (it is not fatal: a keyless local upstream is legitimate when no
+// api_key_env is configured at all).
+func (c *Config) MissingKeyEnv() []string {
+	var out []string
+	for _, name := range c.AliasNames() {
+		if env := c.Aliases[name].APIKeyEnv; env != "" && os.Getenv(env) == "" {
+			out = append(out, name+" ("+env+")")
+		}
+	}
+	return out
+}
+
 func (c *Config) AliasNames() []string {
 	names := make([]string, 0, len(c.Aliases))
 	for n := range c.Aliases {
