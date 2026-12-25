@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -162,6 +163,7 @@ func routerWith(t *testing.T, aliases map[string]Alias) (*Router, http.Handler) 
 func postChat(t *testing.T, h http.Handler, body, contentType, auth string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req.Host = "127.0.0.1:8080" // a local client's Host; httptest's default example.com would trip the rebinding guard
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
@@ -788,6 +790,135 @@ func TestAuthFailuresAreLoggedByCount(t *testing.T) {
 	}
 }
 
+func TestHostRebindingGuard(t *testing.T) {
+	_, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: "http://127.0.0.1:1", Model: "m"},
+	})
+	// Keyless mode: a foreign Host (a rebinding page's origin) is refused.
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.Host = "attacker.example.com"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("foreign Host status = %d, want 403", rec.Code)
+	}
+	// A loopback Host passes.
+	req = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.Host = "localhost:8080"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("loopback Host status = %d, want 200", rec.Code)
+	}
+	// With a key set, the key is the credential: Host is not checked.
+	t.Setenv("ROUTER_API_KEY", "testkey1234567890")
+	req = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.Host = "router.internal"
+	req.Header.Set("Authorization", "Bearer testkey1234567890")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("keyed request with foreign Host status = %d, want 200", rec.Code)
+	}
+}
+
+func TestUnsupportedFieldRejected(t *testing.T) {
+	stub := newStub(http.StatusOK)
+	defer stub.server.Close()
+	_, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: stub.server.URL, Model: "m"},
+	})
+	rec := postChat(t, h, `{"model":"main","models":["expensive"],"messages":[]}`, "application/json", "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 for the routing-shaped field \"models\"", rec.Code)
+	}
+	rec = postChat(t, h, `{"model":"main","temperature":0.5,"messages":[]}`, "application/json", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 for a standard field", rec.Code)
+	}
+}
+
+func TestMarshalWithModelDoesNotEscapeHTML(t *testing.T) {
+	fields := map[string]json.RawMessage{
+		"model":    json.RawMessage(`"main"`),
+		"messages": json.RawMessage(`[{"role":"user","content":"<<<<>>>>&&&&"}]`),
+	}
+	out, err := marshalWithModel(fields, "real-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), `\u003c`) || strings.Contains(string(out), `\u0026`) {
+		t.Fatalf("output HTML-escapes forwarded values: %s", out)
+	}
+	if !strings.Contains(string(out), "<<<<>>>>&&&&") {
+		t.Fatalf("output lost the literal values: %s", out)
+	}
+}
+
+func TestErrorStatusWithoutContentTypeIsReplaced(t *testing.T) {
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header()["Content-Type"] = nil // suppress: no CT, and no sniffing on the stub side
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`<html><body>middlebox error page</body></html>`))
+	}))
+	defer stub.Close()
+	_, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: stub.URL, Model: "m"},
+	})
+	rec := postChat(t, h, `{"model":"main","messages":[]}`, "application/json", "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want the upstream's 400 preserved", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+		t.Fatalf("content type = %q, want the router's application/json replacement (an absent upstream CT must not let the body be sniffed as HTML)", ct)
+	}
+	if strings.Contains(rec.Body.String(), "middlebox") {
+		t.Fatalf("upstream HTML body was relayed: %q", rec.Body.String())
+	}
+}
+
+func TestPhantomBodyConnectionIsClosed(t *testing.T) {
+	t.Setenv("ROUTER_API_KEY", "testkey1234567890")
+	_, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: "http://127.0.0.1:1", Model: "m"},
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: h, ReadTimeout: 300 * time.Millisecond, IdleTimeout: time.Minute}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// Headers declare a 1000-byte body that is never sent, with a
+	// bad key: auth answers 401 without reading the body, and the
+	// server must not wait forever to drain the phantom body.
+	_, _ = conn.Write([]byte("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nAuthorization: Bearer wrong\r\nContent-Length: 1000\r\n\r\n"))
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	start := time.Now()
+	buf := make([]byte, 4096)
+	var got []byte
+	for {
+		n, err := conn.Read(buf)
+		got = append(got, buf[:n]...)
+		if err != nil {
+			break
+		}
+	}
+	elapsed := time.Since(start)
+	if !strings.Contains(string(got), "401") {
+		t.Fatalf("did not receive the 401 response: %q", got)
+	}
+	if elapsed > 4*time.Second {
+		t.Fatalf("connection was held %v by the phantom body; ReadTimeout should close it in ~300ms", elapsed)
+	}
+}
+
 func TestInflightFullReturns503(t *testing.T) {
 	stub := newStub(http.StatusOK)
 	defer stub.server.Close()
@@ -819,12 +950,14 @@ func TestModelsEndpoint(t *testing.T) {
 		"main": {Upstream: "http://127.0.0.1:9000", Model: "m"},
 	})
 	req := httptest.NewRequest(http.MethodPost, "/v1/models", nil)
+	req.Host = "127.0.0.1:8080"
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Errorf("POST /v1/models status = %d, want 405", rec.Code)
 	}
 	req = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.Host = "127.0.0.1:8080"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"main"`) {

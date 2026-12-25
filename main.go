@@ -87,10 +87,18 @@ func main() {
 	srv := &http.Server{
 		Addr:    cfg.Listen,
 		Handler: authMiddleware(mux),
-		// No ReadTimeout/WriteTimeout: chat requests carry large bodies
-		// and SSE responses are long-lived by design. Header reads and
-		// idle connections are bounded, the body size is capped in the
-		// handler, and concurrency is bounded by the router semaphore.
+		// ReadTimeout bounds reading a whole request, body included.
+		// It exists for the connections the HANDLER never reads: a
+		// client that declares a body and never sends it is rejected
+		// by auth (or answered) without the body being consumed, and
+		// the server's attempt to drain that phantom body before
+		// reusing the connection would otherwise wait forever,
+		// holding a listener slot. 30s matches the handler's own
+		// body-read deadline. It does not bound responses: there is
+		// deliberately no WriteTimeout, because SSE streams are
+		// long-lived, and the handler never reads the request again
+		// once the body is in.
+		ReadTimeout:       30 * time.Second,
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    1 << 20,
@@ -175,7 +183,7 @@ func main() {
 		}
 		healthMux := http.NewServeMux()
 		healthMux.HandleFunc("/healthz", healthzHandler)
-		healthSrv = &http.Server{Handler: healthMux, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second}
+		healthSrv = &http.Server{Handler: healthMux, ReadTimeout: 30 * time.Second, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second}
 		hll := &limitListener{Listener: hln, sem: make(chan struct{}, 256), done: make(chan struct{})}
 		log.Printf("health listener on %s (separate from the main listener)", healthAddr)
 		go func() {

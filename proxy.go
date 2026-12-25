@@ -371,7 +371,16 @@ func (rt *Router) handleChat(w http.ResponseWriter, r *http.Request) {
 	rc := http.NewResponseController(w)
 	_ = rc.SetReadDeadline(time.Now().Add(bodyReadDeadline))
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, rt.cfg.MaxBodyBytes))
-	_ = rc.SetReadDeadline(time.Time{})
+	if err == nil {
+		// Clear the deadline only on success. On a timeout the
+		// (already expired) deadline must STAY on the connection:
+		// after this handler returns an error, the server tries to
+		// drain whatever body bytes remain before reusing the
+		// connection, and a cleared deadline would let that drain —
+		// of a body that may never arrive — hold the connection
+		// slot indefinitely.
+		_ = rc.SetReadDeadline(time.Time{})
+	}
 	if err != nil {
 		// A slow sender (read deadline) is a timeout, not a size
 		// violation; the two need different statuses or operators
@@ -388,6 +397,21 @@ func (rt *Router) handleChat(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid request body")
 		log.Printf("chat alias=invalid status=400 ms=%d", time.Since(start).Milliseconds())
 		return
+	}
+	// Only allowlisted fields are forwarded. Everything else in the
+	// body reaches the upstream verbatim, and some upstreams read
+	// routing directives from fields other than "model" (OpenRouter
+	// honours a "models" list, for instance): an unlisted field
+	// could silently override the model the alias chose, which is
+	// the one decision this router exists to own. Unknown fields
+	// are refused, not stripped, so the client learns its request
+	// was not relayed as written.
+	for name := range fields {
+		if !allowedChatFields[name] {
+			writeJSONError(w, http.StatusBadRequest, "unsupported field in request body")
+			log.Printf("chat alias=invalid status=400 ms=%d field=%s", time.Since(start).Milliseconds(), sanitizeForLog(name, 32))
+			return
+		}
 	}
 	alias, ok := rt.cfg.Aliases[aliasName]
 	if !ok {
@@ -563,14 +587,16 @@ func (rt *Router) tryAlias(w http.ResponseWriter, r *http.Request, alias Alias, 
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 			return resp.StatusCode, false, true, fmt.Errorf("upstream returned unexpected content type %q", sanitizeForLog(mt, 64))
 		}
-	} else if len(cts) == 1 && !ctOK {
+	} else if !ctOK {
 		// Error and redirect statuses keep their status, but a body
 		// whose media type is not a chat-API type is replaced by a
 		// fixed JSON error instead of being relayed: an HTML page
 		// from a middlebox is not the upstream's answer, and relaying
 		// it — even under nosniff — hands the client content this
-		// router never vetted. (No Content-Type at all passes
-		// through: there is nothing to misinterpret.)
+		// router never vetted. A MISSING Content-Type is replaced
+		// too: net/http would otherwise sniff the body's first bytes
+		// and happily label an HTML error page text/html on the way
+		// out, nosniff notwithstanding.
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 		for _, k := range responseHeaderAllowlist {
 			if k == "Content-Type" {
@@ -674,7 +700,19 @@ func marshalWithModel(fields map[string]json.RawMessage, model string) ([]byte, 
 		return nil, err
 	}
 	fields["model"] = raw
-	return json.Marshal(fields)
+	// HTML escaping must be OFF: encoding/json otherwise rewrites
+	// every "<", ">" and "&" inside the forwarded values as a
+	// six-byte \uXXXX sequence, so a body full of "<" comes back
+	// out up to ~6x larger than the size the body budget reserved
+	// for it. The escaping is a presentation concern for HTML
+	// documents; this body is JSON for an API.
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(fields); err != nil {
+		return nil, err
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n"), nil
 }
 
 // maxTopLevelKeys bounds the fields map parseModelField builds: a
@@ -682,6 +720,25 @@ func marshalWithModel(fields map[string]json.RawMessage, model string) ([]byte, 
 // map of RawMessage copies is a memory amplifier for adversarial
 // bodies (many tiny keys inflate several-fold in map overhead).
 const maxTopLevelKeys = 1024
+
+// allowedChatFields is the set of top-level chat-completion fields
+// the router forwards. It covers the OpenAI chat API's parameters
+// (current and legacy); routing-shaped fields ("models",
+// "provider", "route", ...) are deliberately absent.
+var allowedChatFields = map[string]bool{
+	"model": true, "messages": true,
+	"temperature": true, "top_p": true, "n": true,
+	"stream": true, "stream_options": true, "stop": true,
+	"max_tokens": true, "max_completion_tokens": true,
+	"presence_penalty": true, "frequency_penalty": true,
+	"logit_bias": true, "logprobs": true, "top_logprobs": true,
+	"user": true, "seed": true,
+	"tools": true, "tool_choice": true, "parallel_tool_calls": true,
+	"functions": true, "function_call": true,
+	"response_format": true, "modalities": true, "audio": true,
+	"reasoning_effort": true, "service_tier": true, "store": true,
+	"metadata": true, "prediction": true, "web_search_options": true,
+}
 
 // parseModelField extracts the "model" value with strict key rules.
 // encoding/json matches struct fields case-insensitively and lets a
@@ -811,6 +868,21 @@ func authMiddleware(next http.Handler) http.Handler {
 		// carries nosniff: error and status bodies are JSON and must
 		// never be reinterpreted as something else by a client.
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		// DNS-rebinding guard for the keyless mode: with no
+		// ROUTER_API_KEY, any web page open in a browser on this
+		// machine could point its own hostname at 127.0.0.1 and use
+		// (and read) the router as that origin. A request whose Host
+		// is not a loopback name did not come from a local client,
+		// so refuse it. With a key set, the key itself is the
+		// credential and Host adds nothing; with ROUTER_ALLOW_OPEN=1
+		// the operator has explicitly accepted a trusted network.
+		if os.Getenv("ROUTER_API_KEY") == "" && os.Getenv("ROUTER_ALLOW_OPEN") != "1" {
+			if host := hostOnly(r.Host); host != "" && !isLoopbackHost(host) {
+				authFailures.record(http.StatusForbidden)
+				writeJSONError(w, http.StatusForbidden, "forbidden host")
+				return
+			}
+		}
 		if r.URL.Path == "/healthz" {
 			next.ServeHTTP(w, r)
 			return
@@ -845,6 +917,7 @@ type authFailureLog struct {
 	last       time.Time
 	unauth     int
 	badRequest int
+	forbidden  int
 }
 
 func (f *authFailureLog) record(status int) {
@@ -855,12 +928,23 @@ func (f *authFailureLog) record(status int) {
 		f.unauth++
 	case http.StatusBadRequest:
 		f.badRequest++
+	case http.StatusForbidden:
+		f.forbidden++
 	}
 	if time.Since(f.last) >= f.window {
-		log.Printf("auth failures since last report: status401=%d status400=%d", f.unauth, f.badRequest)
-		f.unauth, f.badRequest = 0, 0
+		log.Printf("auth failures since last report: status401=%d status400=%d status403=%d", f.unauth, f.badRequest, f.forbidden)
+		f.unauth, f.badRequest, f.forbidden = 0, 0, 0
 		f.last = time.Now()
 	}
+}
+
+// hostOnly extracts the host part of a Host header value, tolerating
+// a missing port and bracketed IPv6 literals.
+func hostOnly(hostport string) string {
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		return h
+	}
+	return strings.Trim(hostport, "[]")
 }
 
 // clientKeyOK compares the presented Bearer key with ROUTER_API_KEY in

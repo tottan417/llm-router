@@ -67,7 +67,9 @@ change.
   (per-request caps alone would allow gigabytes at high concurrency);
   total in-flight requests are capped separately from the relay
   semaphore, which is taken only after the body is read and validated
-  (slowloris cannot starve it); the listener itself caps simultaneous
+  (slowloris cannot starve the relay itself, though a slow sender
+  can hold one body-budget reservation for at most the 30s
+  body-read window); the listener itself caps simultaneous
   connections, including ones still in their header phase; upstream
   streams have a 60s idle timeout wired to the request context, a
   15-minute overall cap per attempt (a steady drip cannot hold a slot
