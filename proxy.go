@@ -319,6 +319,25 @@ func NewRouter(cfg *Config) *Router {
 // writeJSONError answers with a JSON body AND an application/json
 // content type (http.Error would label the same body text/plain,
 // which strict clients reject).
+// writeJSONErrorClose is writeJSONError for responses sent BEFORE
+// the request body has been read (auth rejections, method and
+// media-type refusals, overload, a failed body read). After such a
+// response, net/http tries to drain whatever body bytes remain —
+// or were declared but never sent — before reusing the connection,
+// and that drain would hold the connection (and its listener slot)
+// until the ReadTimeout boundary. Two signals together end it at
+// once: Connection: close tells the client not to reuse the
+// connection, and an already-expired read deadline makes the
+// server's drain read fail immediately (the Connection header
+// alone does NOT skip the drain on its own — verified against a
+// live server: the connection stayed open). The response itself is
+// unaffected: writes use the write deadline, not the read one.
+func writeJSONErrorClose(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Connection", "close")
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+	writeJSONError(w, status, msg)
+}
+
 func writeJSONError(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -328,7 +347,7 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 func (rt *Router) handleChat(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	if r.Method != http.MethodPost {
-		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		writeJSONErrorClose(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
 	// Bound total in-flight requests (including slow body uploads)
@@ -337,7 +356,7 @@ func (rt *Router) handleChat(w http.ResponseWriter, r *http.Request) {
 	case rt.inflight <- struct{}{}:
 		defer func() { <-rt.inflight }()
 	default:
-		writeJSONError(w, http.StatusServiceUnavailable, "too many concurrent requests")
+		writeJSONErrorClose(w, http.StatusServiceUnavailable, "too many concurrent requests")
 		return
 	}
 	// Reserve this request's worst-case body bytes from the global
@@ -348,7 +367,7 @@ func (rt *Router) handleChat(w http.ResponseWriter, r *http.Request) {
 		reserve = totalBodyBudgetBytes
 	}
 	if !rt.bodyBudget.tryAcquire(reserve) {
-		writeJSONError(w, http.StatusServiceUnavailable, "too many concurrent requests")
+		writeJSONErrorClose(w, http.StatusServiceUnavailable, "too many concurrent requests")
 		return
 	}
 	// The reservation is released EARLY — as soon as the final
@@ -362,7 +381,7 @@ func (rt *Router) handleChat(w http.ResponseWriter, r *http.Request) {
 	defer release()
 	mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mt != "application/json" {
-		writeJSONError(w, http.StatusUnsupportedMediaType, "content type must be application/json")
+		writeJSONErrorClose(w, http.StatusUnsupportedMediaType, "content type must be application/json")
 		return
 	}
 	// Bound the body read itself so a client that never finishes
@@ -386,9 +405,9 @@ func (rt *Router) handleChat(w http.ResponseWriter, r *http.Request) {
 		// violation; the two need different statuses or operators
 		// cannot tell a broken client from an oversized one.
 		if errors.Is(err, os.ErrDeadlineExceeded) {
-			writeJSONError(w, http.StatusRequestTimeout, "request body read timed out")
+			writeJSONErrorClose(w, http.StatusRequestTimeout, "request body read timed out")
 		} else {
-			writeJSONError(w, http.StatusRequestEntityTooLarge, "request body too large or unreadable")
+			writeJSONErrorClose(w, http.StatusRequestEntityTooLarge, "request body too large or unreadable")
 		}
 		return
 	}
@@ -477,7 +496,7 @@ func (rt *Router) handleChat(w http.ResponseWriter, r *http.Request) {
 
 func (rt *Router) handleModels(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		writeJSONErrorClose(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
 	type modelEntry struct {
@@ -736,8 +755,13 @@ var allowedChatFields = map[string]bool{
 	"tools": true, "tool_choice": true, "parallel_tool_calls": true,
 	"functions": true, "function_call": true,
 	"response_format": true, "modalities": true, "audio": true,
-	"reasoning_effort": true, "service_tier": true, "store": true,
-	"metadata": true, "prediction": true, "web_search_options": true,
+	"reasoning_effort": true, "service_tier": true,
+	"metadata": true, "prediction": true,
+	// Deliberately absent, beyond the routing-shaped fields:
+	// "store" asks the upstream to RETAIN the conversation, and
+	// "web_search_options" makes the upstream fetch external web
+	// content — side effects beyond relaying a completion, which
+	// an operator who wants them can re-enable explicitly.
 }
 
 // parseModelField extracts the "model" value with strict key rules.
@@ -877,9 +901,11 @@ func authMiddleware(next http.Handler) http.Handler {
 		// credential and Host adds nothing; with ROUTER_ALLOW_OPEN=1
 		// the operator has explicitly accepted a trusted network.
 		if os.Getenv("ROUTER_API_KEY") == "" && os.Getenv("ROUTER_ALLOW_OPEN") != "1" {
-			if host := hostOnly(r.Host); host != "" && !isLoopbackHost(host) {
+			// An empty Host (HTTP/1.0-style) is refused too: local
+			// clients always name the host they meant to reach.
+			if host := hostOnly(r.Host); host == "" || !isLoopbackHost(host) {
 				authFailures.record(http.StatusForbidden)
-				writeJSONError(w, http.StatusForbidden, "forbidden host")
+				writeJSONErrorClose(w, http.StatusForbidden, "forbidden host")
 				return
 			}
 		}
@@ -891,12 +917,12 @@ func authMiddleware(next http.Handler) http.Handler {
 		// Authorization headers; ambiguity here is refused outright.
 		if len(r.Header.Values("Authorization")) > 1 {
 			authFailures.record(http.StatusBadRequest)
-			writeJSONError(w, http.StatusBadRequest, "multiple authorization headers")
+			writeJSONErrorClose(w, http.StatusBadRequest, "multiple authorization headers")
 			return
 		}
 		if !clientKeyOK(r.Header.Get("Authorization")) {
 			authFailures.record(http.StatusUnauthorized)
-			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			writeJSONErrorClose(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
 		next.ServeHTTP(w, r)
