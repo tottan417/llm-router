@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseModelFieldStrict(t *testing.T) {
@@ -272,6 +273,22 @@ func TestIPAllowed(t *testing.T) {
 		{"0.0.0.0", dialStrict, false},
 		{"8.8.8.8", dialStrict, true},
 		{"1.1.1.1", dialStrict, true},
+		// Cloud metadata must be refused in EVERY mode: the IPv6 IMDS
+		// address is ULA, not link-local, so range checks alone miss it.
+		{"fd00:ec2::254", dialStrict, false},
+		{"fd00:ec2::254", dialAllowPrivate, false},
+		{"fd00:ec2::254", dialLoopbackOnly, false},
+		// NAT64 well-known prefixes embed an IPv4 address; the
+		// metadata IP in translation is still the metadata IP.
+		{"64:ff9b::a9fe:a9fe", dialStrict, false},
+		{"64:ff9b::a9fe:a9fe", dialAllowPrivate, false},
+		{"64:ff9b:1::a9fe:a9fe", dialStrict, false},
+		{"64:ff9b::808:808", dialStrict, false}, // 8.8.8.8 via NAT64
+		// Reserved / special ranges dialStrict must not touch.
+		{"0.0.0.1", dialStrict, false},
+		{"0.1.2.3", dialStrict, false},
+		{"240.0.0.1", dialStrict, false},
+		{"198.18.0.5", dialStrict, false},
 	}
 	for _, tc := range cases {
 		ip := net.ParseIP(tc.ip)
@@ -357,7 +374,7 @@ func TestUpstreamContentTypeGate(t *testing.T) {
 
 func TestConfigTrailingDataRejected(t *testing.T) {
 	base := `{"aliases":{"main":{"upstream":"http://127.0.0.1:9000","model":"m"}}}`
-	for _, suffix := range []string{" {}", " garbage", "\n{}"} {
+	for _, suffix := range []string{" {}", " garbage", "\n{}", "}", "]"} {
 		if _, err := LoadConfig(writeConfig(t, base+suffix)); err == nil {
 			t.Errorf("trailing data %q accepted", suffix)
 		}
@@ -384,6 +401,75 @@ func TestParseModelFieldTrailingData(t *testing.T) {
 	}
 	if _, err := parseModelField([]byte("{\"model\":\"main\"}  \n")); err != nil {
 		t.Errorf("trailing whitespace rejected: %v", err)
+	}
+}
+
+func TestClientsSeparatedByMode(t *testing.T) {
+	rt, _ := routerWith(t, map[string]Alias{
+		"main": {Upstream: "http://127.0.0.1:9000", Model: "m"},
+	})
+	if rt.clientFor(dialStrict) == rt.clientFor(dialAllowPrivate) {
+		t.Error("dial modes share one client/transport: idle connections could cross modes")
+	}
+	if rt.clientFor(dialStrict) != rt.clientFor(dialStrict) {
+		t.Error("clientFor is not stable for a mode")
+	}
+}
+
+func TestIdleTimeoutAbortsSilentUpstream(t *testing.T) {
+	old := upstreamIdleTimeout
+	upstreamIdleTimeout = 300 * time.Millisecond
+	defer func() { upstreamIdleTimeout = old }()
+
+	hang := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: {\"partial\""))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done() // headers sent, then silence forever
+	}))
+	defer hang.Close()
+	_, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: hang.URL, Model: "m"},
+	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		postChat(t, h, `{"model":"main","messages":[]}`, "application/json", "")
+	}()
+	select {
+	case <-done:
+		// The relay aborted on the idle timeout instead of hanging.
+	case <-time.After(5 * time.Second):
+		t.Fatal("relay did not abort: idle timeout is not wired to the request context")
+	}
+}
+
+func TestInflightFullReturns503(t *testing.T) {
+	stub := newStub(http.StatusOK)
+	defer stub.server.Close()
+	rt, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: stub.server.URL, Model: "m"},
+	})
+	for i := 0; i < maxInflightRequests; i++ {
+		rt.inflight <- struct{}{}
+	}
+	rec := postChat(t, h, `{"model":"main","messages":[]}`, "application/json", "")
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("status = %d, want 503 when the in-flight cap is full", rec.Code)
+	}
+}
+
+func TestConfigMaxBodyCeiling(t *testing.T) {
+	tooBig := `{"max_body_bytes":104857600,"aliases":{"main":{"upstream":"http://127.0.0.1:9000","model":"m"}}}`
+	if _, err := LoadConfig(writeConfig(t, tooBig)); err == nil {
+		t.Error("max_body_bytes above the ceiling accepted")
+	}
+	negative := `{"max_body_bytes":-1,"aliases":{"main":{"upstream":"http://127.0.0.1:9000","model":"m"}}}`
+	if _, err := LoadConfig(writeConfig(t, negative)); err == nil {
+		t.Error("negative max_body_bytes accepted")
 	}
 }
 
