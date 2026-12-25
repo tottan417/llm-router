@@ -1,0 +1,1 @@
+{"aliases":{"fast":{"api_key_env":"FAST_UPSTREAM_API_KEY","fallback":"","model":"some-hosted-model","upstream":"https://api.example.com"},"main":{"api_key_env":"","fallback":"fast","model":"your-local-model","upstream":"http://127.0.0.1:8081"}},"listen":":8080","max_body_bytes":4194304}
