@@ -20,10 +20,12 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -63,7 +65,11 @@ func main() {
 			"Set ROUTER_API_KEY, bind 127.0.0.1, or set ROUTER_ALLOW_OPEN=1 if this network is fully trusted.", cfg.Listen)
 	}
 	if os.Getenv("ROUTER_API_KEY") == "" {
-		log.Print("WARNING: ROUTER_API_KEY is not set; the router accepts any caller on this loopback address.")
+		if listenIsLoopback(cfg.Listen) {
+			log.Print("WARNING: ROUTER_API_KEY is not set; the router accepts any caller on this loopback address.")
+		} else {
+			log.Printf("WARNING: ROUTER_API_KEY is not set and ROUTER_ALLOW_OPEN=1: the router accepts ANY caller that can reach %s. This must be a fully trusted, firewalled network.", cfg.Listen)
+		}
 	}
 	rt := NewRouter(cfg)
 	mux := http.NewServeMux()
@@ -71,7 +77,7 @@ func main() {
 	mux.HandleFunc("/v1/models", rt.handleModels)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
-			http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -97,7 +103,47 @@ func main() {
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
 	}()
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	// The listener itself is capped: connections still in their
+	// header phase never reach a handler, so the in-flight semaphore
+	// cannot bound them — the accept queue has to.
+	ln, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
 		log.Fatal(err)
 	}
+	if err := srv.Serve(limitListener{ln, make(chan struct{}, maxListenerConns)}); err != nil && err != http.ErrServerClosed {
+		log.Fatal(err)
+	}
+}
+
+// maxListenerConns bounds simultaneous TCP connections, including
+// ones that never finish sending headers.
+const maxListenerConns = 2048
+
+// limitListener is a net.Listener that releases its slot when the
+// accepted connection closes.
+type limitListener struct {
+	net.Listener
+	sem chan struct{}
+}
+
+func (l limitListener) Accept() (net.Conn, error) {
+	l.sem <- struct{}{}
+	c, err := l.Listener.Accept()
+	if err != nil {
+		<-l.sem
+		return nil, err
+	}
+	return &limitConn{Conn: c, sem: l.sem}, nil
+}
+
+type limitConn struct {
+	net.Conn
+	sem  chan struct{}
+	once sync.Once
+}
+
+func (c *limitConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(func() { <-c.sem })
+	return err
 }
