@@ -65,9 +65,13 @@ change.
   up to a hard ceiling) and a 30s read deadline; total in-flight
   requests are capped separately from the relay semaphore, which is
   taken only after the body is read and validated (slowloris cannot
-  starve it); upstream streams have a 60s idle timeout wired to the
-  request context and a 64MiB cap; writes to a stalled client time out
-  per chunk. Only an allowlist of upstream response
+  starve it); the listener itself caps simultaneous connections,
+  including ones still in their header phase; upstream streams have a
+  60s idle timeout wired to the request context, a 15-minute overall
+  cap per attempt (a steady drip cannot hold a slot forever), and a
+  64MiB size cap; writes to a stalled client time out per chunk and
+  the deadline is cleared before the connection returns to the
+  keep-alive pool. Only an allowlist of upstream response
   headers (`Content-Type`, `X-Request-Id`, `Retry-After`) is passed
   back, success responses are restricted to `application/json` /
   `text/event-stream`, and chat responses carry
