@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -48,6 +49,11 @@ func main() {
 	if err != nil {
 		log.Fatal("config error: ", err)
 	}
+	// A key that is only whitespace, padded, or very short is treated
+	// as a configuration error, not as a weak-but-working key.
+	if key := os.Getenv("ROUTER_API_KEY"); key != "" && (strings.TrimSpace(key) != key || len(key) < 16) {
+		log.Fatal("refusing to start: ROUTER_API_KEY is whitespace, padded, or shorter than 16 characters. Set a long random key or unset it.")
+	}
 	// Fail closed: an unauthenticated relay must never be reachable
 	// from other machines. Binding a non-loopback address without a
 	// router key is a startup error, not a warning. ROUTER_ALLOW_OPEN=1
@@ -64,6 +70,10 @@ func main() {
 	mux.HandleFunc("/v1/chat/completions", rt.handleChat)
 	mux.HandleFunc("/v1/models", rt.handleModels)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
