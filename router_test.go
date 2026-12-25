@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -32,7 +33,7 @@ func TestParseModelFieldStrict(t *testing.T) {
 		{"invalid json", `{"model":`, "", true},
 	}
 	for _, tc := range cases {
-		got, err := parseModelField([]byte(tc.body))
+		got, _, err := parseModelField([]byte(tc.body))
 		if tc.wantErr && err == nil {
 			t.Errorf("%s: expected error, got model %q", tc.name, got)
 		}
@@ -265,7 +266,14 @@ func TestIPAllowed(t *testing.T) {
 		{"192.168.1.1", dialAllowPrivate, true},
 		{"100.64.0.1", dialAllowPrivate, true},
 		{"fd00::1", dialAllowPrivate, true},
-		{"127.0.0.1", dialAllowPrivate, true},
+		{"127.0.0.1", dialAllowPrivate, false}, // loopback is dialLoopbackOnly's alone, even for allow_private
+		{"::ffff:0:a9fe:a9fe", dialStrict, false},
+		{"::ffff:0:a9fe:a9fe", dialAllowPrivate, false},
+		{"fec0::1", dialAllowPrivate, false},
+		{"fec0::1", dialStrict, false},
+		{"168.63.129.16", dialStrict, false},
+		{"100.100.100.200", dialAllowPrivate, false},
+		{"fd00:ec2::123", dialAllowPrivate, false},
 		{"10.0.0.5", dialStrict, false},
 		{"192.168.1.1", dialStrict, false},
 		{"100.64.0.1", dialStrict, false},
@@ -398,6 +406,113 @@ func TestConfigTrailingDataRejected(t *testing.T) {
 	}
 }
 
+func TestMultipleContentTypeHeadersRejected(t *testing.T) {
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Content-Type", "application/json")
+		w.Header().Add("Content-Type", "text/html")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"choices":[]}`))
+	}))
+	defer stub.Close()
+	_, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: stub.URL, Model: "m"},
+	})
+	rec := postChat(t, h, `{"model":"main","messages":[]}`, "application/json", "")
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502 when upstream sends two Content-Type headers", rec.Code)
+	}
+}
+
+func TestErrorStatusWithBadContentTypeIsReplaced(t *testing.T) {
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`<html><body>middlebox error page</body></html>`))
+	}))
+	defer stub.Close()
+	_, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: stub.URL, Model: "m"},
+	})
+	rec := postChat(t, h, `{"model":"main","messages":[]}`, "application/json", "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want the upstream's 400 preserved", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+		t.Fatalf("content type = %q, want the router's application/json replacement", ct)
+	}
+	if strings.Contains(rec.Body.String(), "middlebox") {
+		t.Fatalf("upstream HTML body was relayed: %q", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"error"`) {
+		t.Fatalf("replacement body is not the router's JSON error: %q", rec.Body.String())
+	}
+}
+
+func TestParseModelFieldKeyCap(t *testing.T) {
+	var sb strings.Builder
+	sb.WriteString(`{"model":"main"`)
+	for i := 0; i < maxTopLevelKeys+1; i++ {
+		fmt.Fprintf(&sb, `,"key%d":0`, i)
+	}
+	sb.WriteString(`}`)
+	if _, _, err := parseModelField([]byte(sb.String())); err == nil {
+		t.Fatal("a body with more than maxTopLevelKeys top-level keys was accepted")
+	}
+}
+
+func TestConfigUpstreamQueryFragmentRejected(t *testing.T) {
+	for _, up := range []string{
+		"https://api.example.com?",
+		"https://api.example.com#",
+		"https://api.example.com?x=1",
+		"https://api.example.com#frag",
+	} {
+		body := `{"aliases":{"main":{"upstream":"` + up + `","model":"m"}}}`
+		if _, err := LoadConfig(writeConfig(t, body)); err == nil {
+			t.Errorf("upstream %q accepted", up)
+		}
+	}
+}
+
+func TestBodyBudgetReleasedWhenRelayStarts(t *testing.T) {
+	old := totalBodyBudgetBytes
+	totalBodyBudgetBytes = 1 << 20 // exactly one reservation
+	defer func() { totalBodyBudgetBytes = old }()
+
+	release := make(chan struct{})
+	streaming := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: x\n\n"))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-release // hold the stream open
+	}))
+	defer streaming.Close()
+	fast := newStub(http.StatusOK)
+	defer fast.server.Close()
+	_, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: streaming.URL, Model: "m"},
+		"fast": {Upstream: fast.server.URL, Model: "m"},
+	})
+	first := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		first <- postChat(t, h, `{"model":"main","stream":true,"messages":[]}`, "application/json", "")
+	}()
+	// The first request is now mid-stream. Its body reservation must
+	// already be released, so a second request fits the budget.
+	time.Sleep(300 * time.Millisecond)
+	rec := postChat(t, h, `{"model":"fast","messages":[]}`, "application/json", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("second request status = %d, want 200 (budget released at relay start)", rec.Code)
+	}
+	close(release)
+	if rec := <-first; rec.Code != http.StatusOK {
+		t.Fatalf("first request status = %d, want 200", rec.Code)
+	}
+}
+
 func TestConfigBarePrefixAndBadAliasName(t *testing.T) {
 	bare := `{"aliases":{"main":{"upstream":"https://api.example.com","model":"m","api_key_env":"LLM_UPSTREAM_"}}}`
 	if _, err := LoadConfig(writeConfig(t, bare)); err == nil {
@@ -410,10 +525,10 @@ func TestConfigBarePrefixAndBadAliasName(t *testing.T) {
 }
 
 func TestParseModelFieldTrailingData(t *testing.T) {
-	if _, err := parseModelField([]byte(`{"model":"main"} {"x":1}`)); err == nil {
+	if _, _, err := parseModelField([]byte(`{"model":"main"} {"x":1}`)); err == nil {
 		t.Error("trailing JSON object accepted")
 	}
-	if _, err := parseModelField([]byte("{\"model\":\"main\"}  \n")); err != nil {
+	if _, _, err := parseModelField([]byte("{\"model\":\"main\"}  \n")); err != nil {
 		t.Errorf("trailing whitespace rejected: %v", err)
 	}
 }
