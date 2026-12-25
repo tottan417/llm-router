@@ -106,7 +106,10 @@ func validateAlias(name string, a Alias, all map[string]Alias) error {
 	if u.Path != "" && u.Path != "/" {
 		return fmt.Errorf("alias %q: upstream must not contain a path", name)
 	}
-	if u.RawQuery != "" || u.Fragment != "" {
+	if u.RawQuery != "" || u.Fragment != "" || u.ForceQuery || strings.ContainsAny(a.Upstream, "?#") {
+		// A trailing bare "?" or "#" leaves RawQuery/Fragment empty
+		// but still corrupts later URL construction; reject on the
+		// raw string as well as the parsed fields.
 		return fmt.Errorf("alias %q: upstream must not contain a query or fragment", name)
 	}
 	// Plain HTTP is allowed only towards loopback (local llama-server etc.).

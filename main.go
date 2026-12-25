@@ -28,6 +28,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 func main() {
@@ -52,9 +53,16 @@ func main() {
 		log.Fatal("config error: ", err)
 	}
 	// A key that is only whitespace, padded, or very short is treated
-	// as a configuration error, not as a weak-but-working key.
-	if key := os.Getenv("ROUTER_API_KEY"); key != "" && (strings.TrimSpace(key) != key || len(key) < 16) {
+	// as a configuration error, not as a weak-but-working key. Length
+	// is counted in characters, not bytes.
+	if key := os.Getenv("ROUTER_API_KEY"); key != "" && (strings.TrimSpace(key) != key || utf8.RuneCountInString(key) < 16) {
 		log.Fatal("refusing to start: ROUTER_API_KEY is whitespace, padded, or shorter than 16 characters. Set a long random key or unset it.")
+	}
+	// TLS is optional and configured as a pair; half a pair is a
+	// configuration error, not a silent plain-HTTP start.
+	tlsCert, tlsKey := os.Getenv("ROUTER_TLS_CERT"), os.Getenv("ROUTER_TLS_KEY")
+	if (tlsCert == "") != (tlsKey == "") {
+		log.Fatal("refusing to start: ROUTER_TLS_CERT and ROUTER_TLS_KEY must be set together (or both unset for plain HTTP behind a TLS-terminating proxy).")
 	}
 	// Fail closed: an unauthenticated relay must never be reachable
 	// from other machines. Binding a non-loopback address without a
@@ -75,14 +83,7 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/chat/completions", rt.handleChat)
 	mux.HandleFunc("/v1/models", rt.handleModels)
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"ok"}`))
-	})
+	mux.HandleFunc("/healthz", healthzHandler)
 	srv := &http.Server{
 		Addr:    cfg.Listen,
 		Handler: authMiddleware(mux),
@@ -96,14 +97,43 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	var healthSrv *http.Server
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
+		if healthSrv != nil {
+			_ = healthSrv.Shutdown(shutdownCtx)
+		}
 	}()
 	for _, m := range cfg.MissingKeyEnv() {
 		log.Printf("WARNING: alias %s: the api_key_env variable is not set; that upstream will be called without a key.", m)
+	}
+	// A large max_body_bytes against the fixed total body budget
+	// silently collapses concurrency (at 64MiB, eight requests
+	// exhaust it); surface that arithmetic instead of letting it
+	// surprise the operator as unexplained 503s.
+	if n := totalBodyBudgetBytes / cfg.MaxBodyBytes; n < 32 {
+		log.Printf("WARNING: max_body_bytes=%d with the %d-byte total body budget allows at most %d concurrent request bodies; expect 503s under modest concurrency.", cfg.MaxBodyBytes, totalBodyBudgetBytes, n)
+	}
+	// A fallback that crosses the local/remote boundary changes
+	// where prompts go when the primary fails — silently, by design
+	// of the fallback mechanism. Say it out loud at startup.
+	for _, name := range cfg.AliasNames() {
+		a := cfg.Aliases[name]
+		if a.Fallback == "" {
+			continue
+		}
+		fb, ok := cfg.Aliases[a.Fallback]
+		if !ok {
+			continue
+		}
+		lu, lerr := parseUpstream(a.Upstream)
+		lf, ferr := parseUpstream(fb.Upstream)
+		if lerr == nil && ferr == nil && isLoopbackHost(lu.Hostname()) != isLoopbackHost(lf.Hostname()) {
+			log.Printf("NOTICE: alias %q falls back to %q across the local/remote boundary: if the primary fails, prompts are sent to the %s upstream without further notice.", name, a.Fallback, map[bool]string{true: "local", false: "remote"}[isLoopbackHost(lf.Hostname())])
+		}
 	}
 	// The listener itself is capped: connections still in their
 	// header phase never reach a handler, so the in-flight semaphore
@@ -116,13 +146,65 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// Verify the ACTUAL bound address, not the configured string:
+	// listenIsLoopback trusts the name "localhost", but /etc/hosts or
+	// a container resolver can point that name at a non-loopback
+	// address. An unauthenticated router bound there must not start.
+	if os.Getenv("ROUTER_API_KEY") == "" && os.Getenv("ROUTER_ALLOW_OPEN") != "1" {
+		if ta, ok := ln.Addr().(*net.TCPAddr); ok && ta.IP != nil && !ta.IP.IsLoopback() {
+			_ = ln.Close()
+			log.Fatalf("refusing to start: %q resolved to non-loopback address %s and ROUTER_API_KEY is not set.", cfg.Listen, ta.IP)
+		}
+	}
 	// Announced only after the bind succeeded: a port conflict must
 	// not be preceded by a "listening" line in the log.
-	log.Printf("llm-router listening on %s, aliases=%v", cfg.Listen, cfg.AliasNames())
+	scheme := "http"
+	if tlsCert != "" {
+		scheme = "https"
+	}
+	log.Printf("llm-router listening on %s (%s), aliases=%v", cfg.Listen, scheme, cfg.AliasNames())
+	// Optional separate health listener: health checks then never
+	// compete with unauthenticated client connections for the main
+	// listener's slots, so a flood cannot turn into a health-check
+	// failure restart loop. Internal use only — it serves nothing
+	// but /healthz and takes no key, by design.
+	if healthAddr := os.Getenv("ROUTER_HEALTH_LISTEN"); healthAddr != "" {
+		hln, err := net.Listen("tcp", healthAddr)
+		if err != nil {
+			log.Fatal("health listener: ", err)
+		}
+		healthMux := http.NewServeMux()
+		healthMux.HandleFunc("/healthz", healthzHandler)
+		healthSrv = &http.Server{Handler: healthMux, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second}
+		hll := &limitListener{Listener: hln, sem: make(chan struct{}, 256), done: make(chan struct{})}
+		log.Printf("health listener on %s (separate from the main listener)", healthAddr)
+		go func() {
+			if err := healthSrv.Serve(hll); err != nil && err != http.ErrServerClosed {
+				log.Printf("health listener stopped: %v", err)
+			}
+		}()
+	}
 	ll := &limitListener{Listener: ln, sem: make(chan struct{}, maxListenerConns), done: make(chan struct{})}
-	if err := srv.Serve(ll); err != nil && err != http.ErrServerClosed {
+	if tlsCert != "" {
+		err = srv.ServeTLS(ll, tlsCert, tlsKey)
+	} else {
+		err = srv.Serve(ll)
+	}
+	if err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
+}
+
+func healthzHandler(w http.ResponseWriter, r *http.Request) {
+	// Set here as well as in authMiddleware: the separate health
+	// listener does not pass through the middleware.
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte(`{"status":"ok"}`))
 }
 
 // maxListenerConns bounds simultaneous TCP connections, including

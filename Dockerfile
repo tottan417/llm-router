@@ -14,6 +14,10 @@ COPY --from=build /llm-router /usr/local/bin/llm-router
 WORKDIR /app
 USER router
 EXPOSE 8080
+# Assumes the mounted config listens on 127.0.0.1:8080 inside the
+# container (as config.example.json does); adjust if yours differs.
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s \
+  CMD wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1
 # No config is baked into the image: mount your own config.json at
 # /app/config.json (it must bind a non-loopback address only together
 # with ROUTER_API_KEY, otherwise the router refuses to start).

@@ -1,0 +1,5 @@
+*_test.go
+.git
+.github
+*.md
+config.json
