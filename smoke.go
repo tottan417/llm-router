@@ -131,7 +131,12 @@ func runSmoke(cfg *Config, aliasName string) int {
 		}
 		body["model"] = alias.Model
 		raw, _ := json.Marshal(body)
-		url := strings.TrimSuffix(alias.Upstream, "/") + "/v1/chat/completions"
+		url, err := chatCompletionsURL(alias.Upstream)
+		if err != nil {
+			fmt.Printf("FAIL %s: build request url: %v\n", tc.name, err)
+			failures++
+			continue
+		}
 		req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(raw))
 		if err != nil {
 			fmt.Printf("FAIL %s: build request: %v\n", tc.name, err)
