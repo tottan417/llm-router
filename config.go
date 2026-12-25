@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -39,6 +40,12 @@ type Config struct {
 
 const defaultMaxBody = 4 << 20 // 4 MiB
 
+// maxBodyCeiling bounds max_body_bytes itself: the cap exists to
+// bound memory, so a config that raises it without limit (or to a
+// negative value that some reader might treat as "unlimited") is a
+// configuration error.
+const maxBodyCeiling = 64 << 20 // 64 MiB
+
 func LoadConfig(path string) (*Config, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -50,13 +57,19 @@ func LoadConfig(path string) (*Config, error) {
 	if err := dec.Decode(&cfg); err != nil {
 		return nil, fmt.Errorf("config parse: %w", err)
 	}
-	if dec.More() {
+	// dec.More() is not enough here: it reports false for a stray
+	// closing token ("}" or "]") at the top level. Require clean EOF,
+	// the same check parseModelField applies to request bodies.
+	if _, err := dec.Token(); err != io.EOF {
 		return nil, fmt.Errorf("config parse: trailing data after the JSON object")
 	}
 	if cfg.Listen == "" {
 		cfg.Listen = "127.0.0.1:8080"
 	}
-	if cfg.MaxBodyBytes <= 0 {
+	if cfg.MaxBodyBytes < 0 || cfg.MaxBodyBytes > maxBodyCeiling {
+		return nil, fmt.Errorf("max_body_bytes %d out of range (0 = default, max %d)", cfg.MaxBodyBytes, maxBodyCeiling)
+	}
+	if cfg.MaxBodyBytes == 0 {
 		cfg.MaxBodyBytes = defaultMaxBody
 	}
 	if len(cfg.Aliases) == 0 {
