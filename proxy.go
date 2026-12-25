@@ -20,15 +20,54 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
 
 type Router struct {
-	cfg      *Config
-	clients  map[dialMode]*http.Client // one transport per dial mode (see newUpstreamClient)
-	sem      chan struct{}             // bounds concurrent upstream relays
-	inflight chan struct{}             // bounds concurrent requests, body read included
+	cfg        *Config
+	clients    map[dialMode]*http.Client // one transport per dial mode (see newUpstreamClient)
+	sem        chan struct{}             // bounds concurrent upstream relays
+	inflight   chan struct{}             // bounds concurrent requests, body read included
+	bodyBudget *byteBudget               // bounds the SUM of body bytes held by all in-flight requests
+}
+
+// totalBodyBudgetBytes caps the aggregate request-body memory of
+// all in-flight chat requests combined. Per-request caps alone do
+// not bound memory: maxInflightRequests × max_body_bytes reaches
+// ~4 GiB even at the 4 MiB default, and rewriteModel's
+// unmarshal/marshal copies multiply it further. Each request
+// reserves its worst case (max_body_bytes, clamped to the whole
+// budget so one request always fits) before reading, and holds the
+// reservation until the handler returns — which also covers the
+// rewrite copies made during the relay. A var so tests can shrink
+// it.
+var totalBodyBudgetBytes int64 = 512 << 20
+
+// byteBudget is a counting semaphore with variable weights.
+type byteBudget struct {
+	mu    sync.Mutex
+	limit int64
+	used  int64
+}
+
+func newByteBudget(limit int64) *byteBudget { return &byteBudget{limit: limit} }
+
+func (b *byteBudget) tryAcquire(n int64) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.used+n > b.limit {
+		return false
+	}
+	b.used += n
+	return true
+}
+
+func (b *byteBudget) release(n int64) {
+	b.mu.Lock()
+	b.used -= n
+	b.mu.Unlock()
 }
 
 func (rt *Router) clientFor(mode dialMode) *http.Client {
@@ -121,6 +160,7 @@ var blockedAlways = []*net.IPNet{
 	mustCIDR("64:ff9b:1::/48"), // NAT64 local-use prefix
 	mustCIDR("2002::/16"),      // 6to4 (embeds an IPv4 address)
 	mustCIDR("2001::/32"),      // Teredo (embeds an IPv4 address)
+	mustCIDR("::/96"),          // deprecated IPv4-compatible IPv6 (embeds an IPv4 address; ::1 and :: are classified before this list is consulted)
 }
 
 var blockedHosts = []net.IP{
@@ -153,6 +193,15 @@ func ipAllowed(ip net.IP, mode dialMode) bool {
 	}
 	if v4 := ip.To4(); v4 != nil {
 		ip = v4
+	}
+	// Loopback and unspecified are classified HERE, before the
+	// blocked list: ::1 and :: both fall inside the deprecated ::/96
+	// range in blockedAlways, and must not be swallowed by it.
+	if ip.IsLoopback() {
+		return mode == dialLoopbackOnly || mode == dialAllowPrivate
+	}
+	if ip.IsUnspecified() {
+		return false
 	}
 	for _, h := range blockedHosts {
 		if ip.Equal(h) {
@@ -239,8 +288,9 @@ func NewRouter(cfg *Config) *Router {
 			dialAllowPrivate: newUpstreamClient(dialAllowPrivate),
 			dialLoopbackOnly: newUpstreamClient(dialLoopbackOnly),
 		},
-		sem:      make(chan struct{}, maxConcurrentChats),
-		inflight: make(chan struct{}, maxInflightRequests),
+		sem:        make(chan struct{}, maxConcurrentChats),
+		inflight:   make(chan struct{}, maxInflightRequests),
+		bodyBudget: newByteBudget(totalBodyBudgetBytes),
 	}
 }
 
@@ -270,6 +320,18 @@ func (rt *Router) handleChat(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusServiceUnavailable, "too many concurrent requests")
 		return
 	}
+	// Reserve this request's worst-case body bytes from the global
+	// budget BEFORE reading (see totalBodyBudgetBytes). Like the
+	// semaphores, an exhausted budget is a 503, not a queue.
+	reserve := rt.cfg.MaxBodyBytes
+	if reserve > totalBodyBudgetBytes {
+		reserve = totalBodyBudgetBytes
+	}
+	if !rt.bodyBudget.tryAcquire(reserve) {
+		writeJSONError(w, http.StatusServiceUnavailable, "too many concurrent requests")
+		return
+	}
+	defer rt.bodyBudget.release(reserve)
 	mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mt != "application/json" {
 		writeJSONError(w, http.StatusUnsupportedMediaType, "content type must be application/json")
@@ -403,7 +465,9 @@ func (rt *Router) tryAlias(w http.ResponseWriter, r *http.Request, alias Alias, 
 		return 0, false, false, err
 	}
 	upReq.Header.Set("Content-Type", "application/json")
-	upReq.Header.Set("Accept", r.Header.Get("Accept"))
+	if accept := r.Header.Get("Accept"); accept != "" {
+		upReq.Header.Set("Accept", accept)
+	}
 	// The upstream gets its own key from the environment — never the
 	// client's router key, and never anything from the incoming headers.
 	if alias.APIKeyEnv != "" {
@@ -633,15 +697,49 @@ func authMiddleware(next http.Handler) http.Handler {
 		// Header.Get would silently use the first of several
 		// Authorization headers; ambiguity here is refused outright.
 		if len(r.Header.Values("Authorization")) > 1 {
+			authFailures.record(http.StatusBadRequest)
 			writeJSONError(w, http.StatusBadRequest, "multiple authorization headers")
 			return
 		}
 		if !clientKeyOK(r.Header.Get("Authorization")) {
+			authFailures.record(http.StatusUnauthorized)
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// authFailures makes authentication rejections visible in the log —
+// brute-force attempts and misconfigured clients are otherwise
+// invisible — without logging anything about the requests
+// themselves: counts by status only, never header values, paths or
+// addresses. Reports are throttled to at most one line per minute;
+// the first failure reports immediately.
+var authFailures = &authFailureLog{window: time.Minute}
+
+type authFailureLog struct {
+	mu         sync.Mutex
+	window     time.Duration
+	last       time.Time
+	unauth     int
+	badRequest int
+}
+
+func (f *authFailureLog) record(status int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	switch status {
+	case http.StatusUnauthorized:
+		f.unauth++
+	case http.StatusBadRequest:
+		f.badRequest++
+	}
+	if time.Since(f.last) >= f.window {
+		log.Printf("auth failures since last report: status401=%d status400=%d", f.unauth, f.badRequest)
+		f.unauth, f.badRequest = 0, 0
+		f.last = time.Now()
+	}
 }
 
 // clientKeyOK compares the presented Bearer key with ROUTER_API_KEY in
