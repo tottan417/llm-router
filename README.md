@@ -136,9 +136,10 @@ export LLM_UPSTREAM_FAST_API_KEY='...'   # if referenced by api_key_env
 - **Health checks.** Set `ROUTER_HEALTH_LISTEN` (e.g.
   `127.0.0.1:8081`) to serve `/healthz` on a separate listener, so
   unauthenticated client connections can never crowd health checks
-  out of the main listener's connection cap. Keep that listener on
-  an internal address: it serves nothing but the health check and
-  takes no key.
+  out of the main listener's connection cap. With it set, the main
+  listener stops serving `/healthz` altogether. Keep that listener
+  on an internal address: it serves nothing but the health check
+  and takes no key.
 - **Fallbacks cross boundaries silently.** If `main` is a local model
   and its fallback is a hosted API, a local outage sends prompts to
   the hosted API with no signal to the client. The router logs a
