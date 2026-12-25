@@ -17,7 +17,7 @@ EXPOSE 8080
 # Assumes the mounted config listens on 127.0.0.1:8080 inside the
 # container (as config.example.json does); adjust if yours differs.
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s \
-  CMD wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1
+  CMD if [ -n "$ROUTER_HEALTH_LISTEN" ]; then wget -q -O /dev/null "http://127.0.0.1:${ROUTER_HEALTH_LISTEN##*:}/healthz"; elif [ -n "$ROUTER_TLS_CERT" ]; then wget --no-check-certificate -q -O /dev/null https://127.0.0.1:8080/healthz; else wget -q -O /dev/null http://127.0.0.1:8080/healthz; fi
 # No config is baked into the image: mount your own config.json at
 # /app/config.json (it must bind a non-loopback address only together
 # with ROUTER_API_KEY, otherwise the router refuses to start).
