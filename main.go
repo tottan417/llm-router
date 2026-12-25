@@ -16,11 +16,14 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 )
 
@@ -45,6 +48,17 @@ func main() {
 	if err != nil {
 		log.Fatal("config error: ", err)
 	}
+	// Fail closed: an unauthenticated relay must never be reachable
+	// from other machines. Binding a non-loopback address without a
+	// router key is a startup error, not a warning. ROUTER_ALLOW_OPEN=1
+	// is the explicit escape hatch for a trusted, firewalled network.
+	if os.Getenv("ROUTER_API_KEY") == "" && !listenIsLoopback(cfg.Listen) && os.Getenv("ROUTER_ALLOW_OPEN") != "1" {
+		log.Fatalf("refusing to start: listen address %q is not loopback and ROUTER_API_KEY is not set. "+
+			"Set ROUTER_API_KEY, bind 127.0.0.1, or set ROUTER_ALLOW_OPEN=1 if this network is fully trusted.", cfg.Listen)
+	}
+	if os.Getenv("ROUTER_API_KEY") == "" {
+		log.Print("WARNING: ROUTER_API_KEY is not set; the router accepts any caller on this loopback address.")
+	}
 	rt := NewRouter(cfg)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/chat/completions", rt.handleChat)
@@ -53,14 +67,27 @@ func main() {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
-	if os.Getenv("ROUTER_API_KEY") == "" {
-		log.Print("WARNING: ROUTER_API_KEY is not set; the router accepts any caller. Set it unless this is loopback-only use.")
-	}
 	log.Printf("llm-router listening on %s, aliases=%v", cfg.Listen, cfg.AliasNames())
 	srv := &http.Server{
-		Addr:              cfg.Listen,
-		Handler:           authMiddleware(mux),
+		Addr:    cfg.Listen,
+		Handler: authMiddleware(mux),
+		// No ReadTimeout/WriteTimeout: chat requests carry large bodies
+		// and SSE responses are long-lived by design. Header reads and
+		// idle connections are bounded, the body size is capped in the
+		// handler, and concurrency is bounded by the router semaphore.
 		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
-	log.Fatal(srv.ListenAndServe())
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatal(err)
+	}
 }

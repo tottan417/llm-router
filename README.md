@@ -25,10 +25,25 @@ change.
   accepted for loopback only (local llama-server etc.).
 - **Keys stay out of files and logs.** The router's own key comes from
   `ROUTER_API_KEY`; each alias's upstream key comes from the env var
-  named by `api_key_env`. Neither is ever logged, and the client's
-  router key is never forwarded upstream.
-- **Constant-time auth.** Bearer keys are compared via SHA-256 digests
-  with `subtle.ConstantTimeCompare`.
+  named by `api_key_env`, which must start with `LLM_UPSTREAM_` so a
+  config can never point at an unrelated secret (e.g.
+  `AWS_SECRET_ACCESS_KEY`) and ship it upstream. Neither key is ever
+  logged, and the client's router key is never forwarded upstream.
+- **Fail closed.** The default listen address is `127.0.0.1:8080`.
+  Binding a non-loopback address without `ROUTER_API_KEY` set is a
+  startup error (`ROUTER_ALLOW_OPEN=1` is the explicit escape hatch
+  for a fully trusted network).
+- **Constant-time auth.** The `Bearer ` scheme is mandatory; keys are
+  compared via SHA-256 digests with `subtle.ConstantTimeCompare`.
+- **Strict request parsing.** Requests must be `application/json`;
+  duplicated top-level keys and case-variants of `model` are rejected
+  so the router and the upstream can never disagree about which model
+  was requested.
+- **No redirect chasing, guarded dialing.** Upstream 30x responses are
+  returned to the caller, never followed. After DNS resolution, dials
+  to link-local addresses (including cloud metadata endpoints) are
+  refused. Only an allowlist of upstream response headers
+  (`Content-Type`, `X-Request-Id`, `Retry-After`) is passed back.
 - **Request size cap** (`max_body_bytes`) and per-alias **fallback**:
   on a transport error or upstream 5xx, the request is retried once
   against the fallback alias.
@@ -43,7 +58,7 @@ change.
 go build -o llm-router .
 cp config.example.json config.json   # edit upstreams / models
 export ROUTER_API_KEY='a-long-random-string'
-export FAST_UPSTREAM_API_KEY='...'   # if referenced by api_key_env
+export LLM_UPSTREAM_FAST_API_KEY='...'   # if referenced by api_key_env
 ./llm-router -config config.json
 
 # before switching traffic to a new model:
@@ -54,7 +69,7 @@ export FAST_UPSTREAM_API_KEY='...'   # if referenced by api_key_env
 
 ```json
 {
-  "listen": ":8080",
+  "listen": "127.0.0.1:8080",
   "max_body_bytes": 4194304,
   "aliases": {
     "main": {
@@ -66,7 +81,7 @@ export FAST_UPSTREAM_API_KEY='...'   # if referenced by api_key_env
     "fast": {
       "upstream": "https://api.example.com",
       "model": "some-hosted-model",
-      "api_key_env": "FAST_UPSTREAM_API_KEY",
+      "api_key_env": "LLM_UPSTREAM_FAST_API_KEY",
       "fallback": ""
     }
   }
@@ -78,6 +93,7 @@ export FAST_UPSTREAM_API_KEY='...'   # if referenced by api_key_env
 - Go statically links the standard library into the binary: OS updates
   do **not** patch it. Track Go security releases, rebuild with the
   fixed toolchain, and run `govulncheck ./...` (and
-  `govulncheck -mode binary ./llm-router`) before deploying.
-- If `ROUTER_API_KEY` is unset the router accepts any caller and warns
-  at startup. Do not expose it to a network in that state.
+  `govulncheck -mode binary ./llm-router`) before deploying. CI runs
+  these checks on every push.
+- Unknown fields in the config file are rejected, so a typo such as
+  `fallbak` fails at startup instead of silently disabling a fallback.
