@@ -221,6 +221,15 @@ func main() {
 		}
 		healthMux := http.NewServeMux()
 		healthMux.HandleFunc("/healthz", healthzHandler)
+		// Same catch-all as the main mux: an unknown path on the
+		// health listener (an unauthenticated POST with a body
+		// declared but never sent is the interesting case) gets a
+		// JSON 404 on a promptly closed connection, not net/http's
+		// default 404 with its 30s drain of the 256-slot listener.
+		healthMux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			writeJSONErrorClose(w, r, http.StatusNotFound, "not found")
+		})
 		hs := &http.Server{Handler: healthMux, ReadTimeout: 30 * time.Second, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second}
 		healthSrv.Store(hs)
 		hll := &limitListener{Listener: hln, sem: make(chan struct{}, 256), done: make(chan struct{})}
