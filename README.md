@@ -50,13 +50,24 @@ change.
   - default: public addresses only — private, loopback, CGNAT and
     link-local resolutions are refused;
   - `"allow_private": true` on an alias: private/CGNAT addresses are
-    allowed (e.g. a GPU box on the LAN); link-local — cloud metadata
-    endpoints — stays refused for every alias.
-- **Bounded everything.** Request bodies have a size cap and a 30s
-  read deadline; the concurrency semaphore is taken only after the
-  body is read and validated (slowloris cannot starve it); upstream
-  streams have a 60s idle timeout and a 64MiB cap; writes to a stalled
-  client time out per chunk. Only an allowlist of upstream response
+    allowed (e.g. a GPU box on the LAN); link-local stays refused for
+    every alias.
+
+  Some destinations are refused in **every** mode: the well-known
+  NAT64 prefixes (`64:ff9b::/96`, `64:ff9b:1::/48` — an embedded
+  address is still the embedded address) and specific metadata
+  endpoints that hide inside otherwise-allowed ranges, such as AWS's
+  IPv6 IMDS `fd00:ec2::254` (ULA, not link-local). Strict mode also
+  refuses 0.0.0.0/8, 198.18.0.0/15 and 240.0.0.0/4. Each dial mode has
+  its own connection pool, so a connection opened under
+  `allow_private` can never be reused by a strict request.
+- **Bounded everything.** Request bodies have a size cap (configurable
+  up to a hard ceiling) and a 30s read deadline; total in-flight
+  requests are capped separately from the relay semaphore, which is
+  taken only after the body is read and validated (slowloris cannot
+  starve it); upstream streams have a 60s idle timeout wired to the
+  request context and a 64MiB cap; writes to a stalled client time out
+  per chunk. Only an allowlist of upstream response
   headers (`Content-Type`, `X-Request-Id`, `Retry-After`) is passed
   back, success responses are restricted to `application/json` /
   `text/event-stream`, and chat responses carry
