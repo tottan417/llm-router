@@ -886,7 +886,11 @@ func TestPhantomBodyConnectionIsClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := &http.Server{Handler: h, ReadTimeout: 300 * time.Millisecond, IdleTimeout: time.Minute}
+	// ReadTimeout is deliberately LONG (30s, as in main): the prompt
+	// close must come from the rejection path itself (Connection:
+	// close + an expired read deadline), not from ReadTimeout —
+	// otherwise this test would pass even without that mechanism.
+	srv := &http.Server{Handler: h, ReadTimeout: 30 * time.Second, IdleTimeout: time.Minute}
 	go func() { _ = srv.Serve(ln) }()
 	defer srv.Close()
 
@@ -897,7 +901,7 @@ func TestPhantomBodyConnectionIsClosed(t *testing.T) {
 	defer conn.Close()
 	// Headers declare a 1000-byte body that is never sent, with a
 	// bad key: auth answers 401 without reading the body, and the
-	// server must not wait forever to drain the phantom body.
+	// server must not then sit draining the phantom body.
 	_, _ = conn.Write([]byte("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nAuthorization: Bearer wrong\r\nContent-Length: 1000\r\n\r\n"))
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	start := time.Now()
@@ -915,7 +919,67 @@ func TestPhantomBodyConnectionIsClosed(t *testing.T) {
 		t.Fatalf("did not receive the 401 response: %q", got)
 	}
 	if elapsed > 4*time.Second {
-		t.Fatalf("connection was held %v by the phantom body; ReadTimeout should close it in ~300ms", elapsed)
+		t.Fatalf("connection was held %v by the phantom body; the rejection should close it promptly, not at the 30s ReadTimeout", elapsed)
+	}
+}
+
+func TestPreReadRejectionsCloseConnection(t *testing.T) {
+	t.Setenv("ROUTER_API_KEY", "testkey1234567890")
+	_, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: "http://127.0.0.1:1", Model: "m"},
+	})
+	// Auth rejection (body never read): Connection: close must be
+	// set so the server skips draining a possibly-phantom body.
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"main"}`))
+	req.Host = "127.0.0.1:8080"
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", rec.Code)
+	}
+	if got := rec.Header().Get("Connection"); got != "close" {
+		t.Fatalf("401 response Connection = %q, want close", got)
+	}
+	// Wrong media type with a valid key: also a pre-read rejection.
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`x`))
+	req.Host = "127.0.0.1:8080"
+	req.Header.Set("Authorization", "Bearer testkey1234567890")
+	req.Header.Set("Content-Type", "text/plain")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("status = %d, want 415", rec.Code)
+	}
+	if got := rec.Header().Get("Connection"); got != "close" {
+		t.Fatalf("415 response Connection = %q, want close", got)
+	}
+}
+
+func TestEmptyHostRejectedInKeylessMode(t *testing.T) {
+	_, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: "http://127.0.0.1:1", Model: "m"},
+	})
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.Host = ""
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("empty Host status = %d, want 403", rec.Code)
+	}
+}
+
+func TestSideEffectFieldsRejected(t *testing.T) {
+	stub := newStub(http.StatusOK)
+	defer stub.server.Close()
+	_, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: stub.server.URL, Model: "m"},
+	})
+	for _, field := range []string{`"store":true`, `"web_search_options":{}`} {
+		rec := postChat(t, h, `{"model":"main","messages":[],`+field+`}`, "application/json", "")
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("field %s: status = %d, want 400", field, rec.Code)
+		}
 	}
 }
 

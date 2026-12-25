@@ -150,6 +150,12 @@ export LLM_UPSTREAM_FAST_API_KEY='...'   # if referenced by api_key_env
   different `LLM_UPSTREAM_*` variable. Restrict its write
   permissions in production, and review config changes like code
   changes (pull request + CI).
+- **Sizing memory limits.** The body budget reserves 1×
+  `max_body_bytes` per in-flight request, but a request being
+  parsed and re-marshalled holds the body plus its parsed copies:
+  budget for roughly **2× the reservation** (plus map/GC overhead)
+  per in-flight request when setting a container memory limit —
+  i.e. up to ~1 GiB of headroom at the default 512 MiB budget.
 - Go statically links the standard library into the binary: OS updates
   do **not** patch it. Track Go security releases, rebuild with the
   fixed toolchain, and run `govulncheck ./...` (and
