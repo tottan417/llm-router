@@ -26,6 +26,7 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -105,14 +106,17 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	var healthSrv *http.Server
+	// atomic.Pointer: the goroutine below reads this while main is
+	// still starting the health listener; an unsynchronized plain
+	// variable would race (and could lose the health shutdown).
+	var healthSrv atomic.Pointer[http.Server]
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
-		if healthSrv != nil {
-			_ = healthSrv.Shutdown(shutdownCtx)
+		if hs := healthSrv.Load(); hs != nil {
+			_ = hs.Shutdown(shutdownCtx)
 		}
 	}()
 	for _, m := range cfg.MissingKeyEnv() {
@@ -183,11 +187,12 @@ func main() {
 		}
 		healthMux := http.NewServeMux()
 		healthMux.HandleFunc("/healthz", healthzHandler)
-		healthSrv = &http.Server{Handler: healthMux, ReadTimeout: 30 * time.Second, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second}
+		hs := &http.Server{Handler: healthMux, ReadTimeout: 30 * time.Second, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second}
+		healthSrv.Store(hs)
 		hll := &limitListener{Listener: hln, sem: make(chan struct{}, 256), done: make(chan struct{})}
 		log.Printf("health listener on %s (separate from the main listener)", healthAddr)
 		go func() {
-			if err := healthSrv.Serve(hll); err != nil && err != http.ErrServerClosed {
+			if err := hs.Serve(hll); err != nil && err != http.ErrServerClosed {
 				log.Printf("health listener stopped: %v", err)
 			}
 		}()
@@ -208,7 +213,7 @@ func healthzHandler(w http.ResponseWriter, r *http.Request) {
 	// listener does not pass through the middleware.
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if r.Method != http.MethodGet {
-		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		writeJSONErrorClose(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
