@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 	"unicode"
@@ -104,6 +105,11 @@ func msg(role, content string) map[string]any {
 }
 
 func runSmoke(cfg *Config, aliasName string) int {
+	// Same startup hygiene as the server: a named-but-unset key
+	// variable is worth surfacing wherever the config is used.
+	for _, m := range cfg.MissingKeyEnv() {
+		fmt.Fprintf(os.Stderr, "warning: alias %s: the api_key_env variable is not set; that upstream will be called without a key.\n", m)
+	}
 	alias, ok := cfg.Aliases[aliasName]
 	if !ok {
 		fmt.Printf("smoke: alias %q not found in config\n", aliasName)
