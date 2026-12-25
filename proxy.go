@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
+	"net"
 	"net/http"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -21,30 +24,61 @@ func constantTimeEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare(ha[:], hb[:]) == 1
 }
 
-var hopHeaders = []string{
-	"Connection", "Keep-Alive", "Proxy-Connection", "Proxy-Authorization",
-	"Te", "Trailer", "Transfer-Encoding", "Upgrade",
-}
-
-func stripHopHeaders(h http.Header) {
-	for _, k := range hopHeaders {
-		h.Del(k)
-	}
+var responseHeaderAllowlist = []string{
+	"Content-Type", "X-Request-Id", "Retry-After",
 }
 
 type Router struct {
 	cfg    *Config
 	client *http.Client
+	sem    chan struct{} // bounds concurrent chat relays
+}
+
+const maxConcurrentChats = 128
+
+// dialGuard runs after DNS resolution, on the exact IP being dialed,
+// and refuses destinations a configured hostname must never reach:
+// link-local addresses (which include cloud metadata endpoints such
+// as 169.254.169.254) and the unspecified address. Loopback stays
+// allowed: local upstreams are a supported configuration.
+func dialGuard(network, address string, c syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return fmt.Errorf("dial: unparseable address %q", address)
+	}
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+		return fmt.Errorf("dial: refusing link-local/unspecified destination %s", host)
+	}
+	return nil
 }
 
 func NewRouter(cfg *Config) *Router {
+	dialer := &net.Dialer{
+		Timeout: 30 * time.Second,
+		Control: dialGuard,
+	}
 	tr := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialer.DialContext,
 		MaxIdleConns:          32,
 		IdleConnTimeout:       90 * time.Second,
 		ResponseHeaderTimeout: 120 * time.Second,
 	}
-	return &Router{cfg: cfg, client: &http.Client{Transport: tr}}
+	client := &http.Client{
+		Transport: tr,
+		// A proxy must never chase redirects: a 30x from an upstream
+		// would carry the request (and, for 307/308, the body and the
+		// upstream key) to a destination outside the configured
+		// allowlist. Hand the 30x back to the caller instead.
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	return &Router{cfg: cfg, client: client, sem: make(chan struct{}, maxConcurrentChats)}
 }
 
 // rewriteModel swaps the "model" field of a chat request body for the
@@ -59,12 +93,71 @@ func rewriteModel(body []byte, model string) ([]byte, error) {
 	return json.Marshal(fields)
 }
 
-func requestedModel(body []byte) string {
-	var probe struct {
-		Model string `json:"model"`
+// parseModelField extracts the "model" value with strict key rules.
+// encoding/json matches struct fields case-insensitively and lets a
+// repeated key silently override earlier ones, so a body such as
+// {"model":"main","Model":"other"} could make this router and the
+// upstream disagree about which model was requested. Reject those
+// shapes instead of guessing: any duplicated top-level key, and any
+// case-variant of "model", is an error.
+func parseModelField(body []byte) (string, error) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	t, err := dec.Token()
+	if err != nil {
+		return "", fmt.Errorf("body is not valid JSON")
 	}
-	_ = json.Unmarshal(body, &probe)
-	return probe.Model
+	if d, ok := t.(json.Delim); !ok || d != '{' {
+		return "", fmt.Errorf("body is not a JSON object")
+	}
+	seen := map[string]bool{}
+	model := ""
+	modelSeen := false
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return "", fmt.Errorf("body is not valid JSON")
+		}
+		key, _ := kt.(string)
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return "", fmt.Errorf("body is not valid JSON")
+		}
+		if seen[key] {
+			return "", fmt.Errorf("duplicate key %q", key)
+		}
+		seen[key] = true
+		if key != "model" && strings.EqualFold(key, "model") {
+			return "", fmt.Errorf("ambiguous model key %q", key)
+		}
+		if key == "model" {
+			if err := json.Unmarshal(raw, &model); err != nil {
+				return "", fmt.Errorf("model is not a string")
+			}
+			modelSeen = true
+		}
+	}
+	if !modelSeen {
+		return "", fmt.Errorf("model is missing")
+	}
+	return model, nil
+}
+
+// safeAliasForLog renders a client-supplied alias name safe to write
+// to logs: a model field is attacker-controlled text and may contain
+// secrets or kilobytes of junk, so anything that is not a short,
+// plain alias token is logged as a fixed placeholder.
+func safeAliasForLog(name string) string {
+	if len(name) == 0 || len(name) > 32 {
+		return "invalid"
+	}
+	for _, ch := range name {
+		ok := ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' ||
+			ch == '.' || ch == '_' || ch == '-'
+		if !ok {
+			return "invalid"
+		}
+	}
+	return name
 }
 
 // tryAlias performs one upstream call and streams the response back.
@@ -101,9 +194,12 @@ func (rt *Router) tryAlias(w http.ResponseWriter, r *http.Request, name string, 
 		log.Printf("alias=%s upstream status=%d", name, resp.StatusCode)
 		return false
 	}
-	stripHopHeaders(resp.Header)
-	for k, vs := range resp.Header {
-		for _, v := range vs {
+	// Only a small allowlist of upstream response headers is passed
+	// back. Everything else (Set-Cookie, CORS and security headers the
+	// upstream chose for itself, headers named by a Connection token,
+	// ...) stays between the router and the upstream.
+	for _, k := range responseHeaderAllowlist {
+		for _, v := range resp.Header.Values(k) {
 			w.Header().Add(k, v)
 		}
 	}
@@ -139,16 +235,33 @@ func (rt *Router) handleChat(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
 		return
 	}
+	mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mt != "application/json" {
+		http.Error(w, `{"error":"content type must be application/json"}`, http.StatusUnsupportedMediaType)
+		return
+	}
+	select {
+	case rt.sem <- struct{}{}:
+		defer func() { <-rt.sem }()
+	default:
+		http.Error(w, `{"error":"too many concurrent requests"}`, http.StatusServiceUnavailable)
+		return
+	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, rt.cfg.MaxBodyBytes))
 	if err != nil {
 		http.Error(w, `{"error":"request body too large or unreadable"}`, http.StatusRequestEntityTooLarge)
 		return
 	}
-	aliasName := requestedModel(body)
+	aliasName, err := parseModelField(body)
+	if err != nil {
+		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+		log.Printf("chat alias=invalid status=400 ms=%d", time.Since(start).Milliseconds())
+		return
+	}
 	alias, ok := rt.cfg.Aliases[aliasName]
 	if !ok {
 		http.Error(w, `{"error":"unknown model alias"}`, http.StatusBadRequest)
-		log.Printf("chat alias=%q status=400 ms=%d", aliasName, time.Since(start).Milliseconds())
+		log.Printf("chat alias=%s status=400 ms=%d", safeAliasForLog(aliasName), time.Since(start).Milliseconds())
 		return
 	}
 	used := aliasName
@@ -166,10 +279,14 @@ func (rt *Router) handleChat(w http.ResponseWriter, r *http.Request) {
 	// Note: status here is the router-level outcome; per-alias upstream
 	// statuses are logged inside tryAlias. Bodies and headers (which may
 	// carry keys) are never logged.
-	log.Printf("chat alias=%s used=%s ms=%d", aliasName, used, time.Since(start).Milliseconds())
+	log.Printf("chat alias=%s used=%s ms=%d", safeAliasForLog(aliasName), used, time.Since(start).Milliseconds())
 }
 
 func (rt *Router) handleModels(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+		return
+	}
 	type modelObj struct {
 		ID      string `json:"id"`
 		Object  string `json:"object"`
