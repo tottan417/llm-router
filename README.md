@@ -40,10 +40,29 @@ change.
   so the router and the upstream can never disagree about which model
   was requested.
 - **No redirect chasing, guarded dialing.** Upstream 30x responses are
-  returned to the caller, never followed. After DNS resolution, dials
-  to link-local addresses (including cloud metadata endpoints) are
-  refused. Only an allowlist of upstream response headers
-  (`Content-Type`, `X-Request-Id`, `Retry-After`) is passed back.
+  returned to the caller, never followed, and environment proxy
+  variables are ignored (a proxy would hide the real destination from
+  the dial guard). Every dial is checked after DNS resolution against
+  the alias's dial mode:
+  - loopback hosts (`localhost`, 127.0.0.0/8, `::1`, IPv4-mapped
+    forms): the dialed IP must be loopback, whatever the name resolves
+    to;
+  - default: public addresses only — private, loopback, CGNAT and
+    link-local resolutions are refused;
+  - `"allow_private": true` on an alias: private/CGNAT addresses are
+    allowed (e.g. a GPU box on the LAN); link-local — cloud metadata
+    endpoints — stays refused for every alias.
+- **Bounded everything.** Request bodies have a size cap and a 30s
+  read deadline; the concurrency semaphore is taken only after the
+  body is read and validated (slowloris cannot starve it); upstream
+  streams have a 60s idle timeout and a 64MiB cap; writes to a stalled
+  client time out per chunk. Only an allowlist of upstream response
+  headers (`Content-Type`, `X-Request-Id`, `Retry-After`) is passed
+  back, success responses are restricted to `application/json` /
+  `text/event-stream`, and chat responses carry
+  `X-Content-Type-Options: nosniff`. The `smoke` subcommand uses the
+  same hardened client as the router and sanitizes model output before
+  printing it.
 - **Request size cap** (`max_body_bytes`) and per-alias **fallback**:
   on a transport error or upstream 5xx, the request is retried once
   against the fallback alias.
@@ -97,3 +116,7 @@ export LLM_UPSTREAM_FAST_API_KEY='...'   # if referenced by api_key_env
   these checks on every push.
 - Unknown fields in the config file are rejected, so a typo such as
   `fallbak` fails at startup instead of silently disabling a fallback.
+  Trailing data after the config JSON is rejected too.
+- `ROUTER_API_KEY` must be at least 16 characters and unpadded;
+  anything weaker is a startup error. Requests carrying more than one
+  `Authorization` header are refused.
