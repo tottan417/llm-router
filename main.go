@@ -84,7 +84,12 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/chat/completions", rt.handleChat)
 	mux.HandleFunc("/v1/models", rt.handleModels)
-	mux.HandleFunc("/healthz", healthzHandler)
+	// With a separate health listener configured, /healthz leaves
+	// the main mux entirely: the unauthenticated endpoint then
+	// cannot be used to hold main-listener connections at all.
+	if os.Getenv("ROUTER_HEALTH_LISTEN") == "" {
+		mux.HandleFunc("/healthz", healthzHandler)
+	}
 	srv := &http.Server{
 		Addr:    cfg.Listen,
 		Handler: authMiddleware(mux),
@@ -114,10 +119,17 @@ func main() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_ = srv.Shutdown(shutdownCtx)
+		// In parallel, sharing the one deadline: run serially, a
+		// main server that takes the whole 10s would leave the
+		// health server no time at all.
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() { defer wg.Done(); _ = srv.Shutdown(shutdownCtx) }()
 		if hs := healthSrv.Load(); hs != nil {
-			_ = hs.Shutdown(shutdownCtx)
+			wg.Add(1)
+			go func() { defer wg.Done(); _ = hs.Shutdown(shutdownCtx) }()
 		}
+		wg.Wait()
 	}()
 	for _, m := range cfg.MissingKeyEnv() {
 		log.Printf("WARNING: alias %s: the api_key_env variable is not set; that upstream will be called without a key.", m)
@@ -143,8 +155,21 @@ func main() {
 		}
 		lu, lerr := parseUpstream(a.Upstream)
 		lf, ferr := parseUpstream(fb.Upstream)
-		if lerr == nil && ferr == nil && isLoopbackHost(lu.Hostname()) != isLoopbackHost(lf.Hostname()) {
+		if lerr != nil || ferr != nil {
+			continue
+		}
+		// Two crossings are worth saying out loud: the classic
+		// local/remote boundary, and any change of dial mode (a
+		// LAN-trusted allow_private primary falling back to a
+		// strict public API moves prompts OFF the trusted network
+		// just as surely, without crossing the loopback line).
+		boundary := isLoopbackHost(lu.Hostname()) != isLoopbackHost(lf.Hostname())
+		modeChange := modeForAlias(a) != modeForAlias(fb)
+		switch {
+		case boundary:
 			log.Printf("NOTICE: alias %q falls back to %q across the local/remote boundary: if the primary fails, prompts are sent to the %s upstream without further notice.", name, a.Fallback, map[bool]string{true: "local", false: "remote"}[isLoopbackHost(lf.Hostname())])
+		case modeChange:
+			log.Printf("NOTICE: alias %q falls back to %q under a different network trust mode (%s -> %s): if the primary fails, prompts leave the primary's network zone without further notice.", name, a.Fallback, modeForAlias(a), modeForAlias(fb))
 		}
 	}
 	// The listener itself is capped: connections still in their
@@ -213,8 +238,16 @@ func healthzHandler(w http.ResponseWriter, r *http.Request) {
 	// listener does not pass through the middleware.
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if r.Method != http.MethodGet {
-		writeJSONErrorClose(w, http.StatusMethodNotAllowed, "method not allowed")
+		writeJSONErrorClose(w, r, http.StatusMethodNotAllowed, "method not allowed")
 		return
+	}
+	// Answered normally, but on a closing connection when the
+	// request declares a body: this handler never reads one, and
+	// bytes declared but never sent would otherwise hold the
+	// connection in the server's drain until ReadTimeout — on the
+	// unauthenticated health listener, that is free slot occupation.
+	if r.ContentLength != 0 || len(r.TransferEncoding) > 0 {
+		markClose(w, r)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write([]byte(`{"status":"ok"}`))
