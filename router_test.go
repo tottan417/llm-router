@@ -496,6 +496,117 @@ func TestSlowDripUpstreamHitsOverallDeadline(t *testing.T) {
 	}
 }
 
+func TestStreamFailureDoesNotAppendErrorJSON(t *testing.T) {
+	oldIdle := upstreamIdleTimeout
+	upstreamIdleTimeout = 200 * time.Millisecond
+	defer func() { upstreamIdleTimeout = oldIdle }()
+
+	stall := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: partial\n\n"))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done() // then silence until the router gives up
+	}))
+	defer stall.Close()
+	_, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: stall.URL, Model: "m"},
+	})
+	rec := postChat(t, h, `{"model":"main","stream":true,"messages":[]}`, "application/json", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (the status the client actually saw)", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "data: partial") {
+		t.Fatalf("body missing the streamed chunk: %q", body)
+	}
+	if strings.Contains(body, `"error"`) {
+		t.Fatalf("error JSON was appended to the committed stream body: %q", body)
+	}
+}
+
+func TestStalledErrorBodyDrainIsBounded(t *testing.T) {
+	oldIdle := upstreamIdleTimeout
+	upstreamIdleTimeout = 200 * time.Millisecond
+	defer func() { upstreamIdleTimeout = oldIdle }()
+
+	stall := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("partial error body"))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done() // body never finishes
+	}))
+	defer stall.Close()
+	_, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: stall.URL, Model: "m"},
+	})
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- postChat(t, h, `{"model":"main","messages":[]}`, "application/json", "")
+	}()
+	select {
+	case rec := <-done:
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502 after the bounded drain fails over", rec.Code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("draining a stalled 5xx body was not bounded by the idle timeout")
+	}
+}
+
+func TestMissingKeyEnvWarning(t *testing.T) {
+	t.Setenv("LLM_UPSTREAM_SET_FOR_TEST", "x")
+	cfg := &Config{Aliases: map[string]Alias{
+		"a": {Upstream: "http://127.0.0.1:1", Model: "m", APIKeyEnv: "LLM_UPSTREAM_SET_FOR_TEST"},
+		"b": {Upstream: "http://127.0.0.1:1", Model: "m", APIKeyEnv: "LLM_UPSTREAM_UNSET_FOR_TEST"},
+		"c": {Upstream: "http://127.0.0.1:1", Model: "m"},
+	}}
+	got := cfg.MissingKeyEnv()
+	if len(got) != 1 || !strings.Contains(got[0], "b (LLM_UPSTREAM_UNSET_FOR_TEST)") {
+		t.Fatalf("MissingKeyEnv = %v, want only alias b", got)
+	}
+}
+
+func TestLimitListenerCloseUnblocksAccept(t *testing.T) {
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ll := &limitListener{Listener: raw, sem: make(chan struct{}, 1), done: make(chan struct{})}
+	// Fill the single slot.
+	c1, err := net.Dial("tcp", raw.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	srvConn, err := ll.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvConn.Close()
+	// The next Accept blocks on the full semaphore...
+	acceptErr := make(chan error, 1)
+	go func() {
+		_, err := ll.Accept()
+		acceptErr <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	// ...until Close, which must release it immediately.
+	_ = ll.Close()
+	select {
+	case err := <-acceptErr:
+		if err == nil {
+			t.Fatal("blocked Accept returned nil error after Close")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("blocked Accept did not return after Close")
+	}
+}
+
 func TestInflightFullReturns503(t *testing.T) {
 	stub := newStub(http.StatusOK)
 	defer stub.server.Close()
