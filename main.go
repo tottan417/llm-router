@@ -83,7 +83,6 @@ func main() {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
-	log.Printf("llm-router listening on %s, aliases=%v", cfg.Listen, cfg.AliasNames())
 	srv := &http.Server{
 		Addr:    cfg.Listen,
 		Handler: authMiddleware(mux),
@@ -117,6 +116,9 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// Announced only after the bind succeeded: a port conflict must
+	// not be preceded by a "listening" line in the log.
+	log.Printf("llm-router listening on %s, aliases=%v", cfg.Listen, cfg.AliasNames())
 	ll := &limitListener{Listener: ln, sem: make(chan struct{}, maxListenerConns), done: make(chan struct{})}
 	if err := srv.Serve(ll); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
