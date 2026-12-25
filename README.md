@@ -126,6 +126,28 @@ export LLM_UPSTREAM_FAST_API_KEY='...'   # if referenced by api_key_env
 
 ## Notes for operators
 
+- **TLS on the client side.** The router terminates TLS itself when
+  `ROUTER_TLS_CERT` and `ROUTER_TLS_KEY` are both set. If they are
+  not set it serves plain HTTP: on a non-loopback listen address,
+  put a TLS-terminating proxy in front — otherwise `ROUTER_API_KEY`
+  and prompts cross the network in clear text.
+- **Health checks.** Set `ROUTER_HEALTH_LISTEN` (e.g.
+  `127.0.0.1:8081`) to serve `/healthz` on a separate listener, so
+  unauthenticated client connections can never crowd health checks
+  out of the main listener's connection cap. Keep that listener on
+  an internal address: it serves nothing but the health check and
+  takes no key.
+- **Fallbacks cross boundaries silently.** If `main` is a local model
+  and its fallback is a hosted API, a local outage sends prompts to
+  the hosted API with no signal to the client. The router logs a
+  NOTICE at startup for every fallback that crosses the
+  local/remote boundary; for sensitive workloads, do not configure
+  such a fallback.
+- **The config file is a trust boundary.** Anyone who can rewrite
+  `config.json` can point an alias at a different upstream and a
+  different `LLM_UPSTREAM_*` variable. Restrict its write
+  permissions in production, and review config changes like code
+  changes (pull request + CI).
 - Go statically links the standard library into the binary: OS updates
   do **not** patch it. Track Go security releases, rebuild with the
   fixed toolchain, and run `govulncheck ./...` (and
