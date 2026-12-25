@@ -94,7 +94,9 @@ func validateAlias(name string, a Alias, all map[string]Alias) error {
 		return fmt.Errorf("alias %q: api_key_env %q must be %s followed by a name", name, a.APIKeyEnv, apiKeyEnvPrefix)
 	}
 	u, err := url.Parse(a.Upstream)
-	if err != nil || u.Scheme == "" || u.Host == "" {
+	if err != nil || u.Scheme == "" || u.Host == "" || u.Hostname() == "" {
+		// Hostname() too: "https://:8080" has a Host (":8080") but
+		// no host in it, and would only fail later, at dial time.
 		return fmt.Errorf("alias %q: upstream %q is not a valid base URL", name, a.Upstream)
 	}
 	// The upstream is a bare base URL. Anything else (credentials in the
