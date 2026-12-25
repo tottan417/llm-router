@@ -992,7 +992,14 @@ func authMiddleware(next http.Handler) http.Handler {
 				return
 			}
 		}
-		if r.URL.Path == "/healthz" {
+		// The /healthz auth bypass exists only while the endpoint
+		// actually lives on THIS listener. With a separate health
+		// listener configured, main() does not register it here —
+		// and the bypass must not survive it: an unauthenticated
+		// POST /healthz with a declared-but-unsent body would
+		// otherwise sail past auth into the mux's 404 and hold its
+		// connection in the drain like any phantom body.
+		if r.URL.Path == "/healthz" && os.Getenv("ROUTER_HEALTH_LISTEN") == "" {
 			next.ServeHTTP(w, r)
 			return
 		}
