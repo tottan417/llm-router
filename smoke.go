@@ -149,7 +149,7 @@ func runSmoke(cfg *Config, aliasName string) int {
 		}
 		resp, err := client.Do(req)
 		if err != nil {
-			fmt.Printf("FAIL %s: upstream error: %v\n", tc.name, err)
+			fmt.Printf("FAIL %s: upstream error: %s\n", tc.name, sanitizeSnippet(err.Error(), 120))
 			failures++
 			continue
 		}
