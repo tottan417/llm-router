@@ -1,13 +1,21 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"sort"
 	"strings"
 )
+
+// apiKeyEnvPrefix is the only env namespace an alias may draw its
+// upstream key from. Without this, a config could name e.g.
+// AWS_SECRET_ACCESS_KEY or ROUTER_API_KEY and the router would ship
+// that unrelated secret to the upstream as a Bearer token.
+const apiKeyEnvPrefix = "LLM_UPSTREAM_"
 
 // Alias is one named route the app can call (e.g. "main", "fast").
 // The app only ever sees alias names; the real upstream and model
@@ -33,11 +41,13 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, err
 	}
 	var cfg Config
-	if err := json.Unmarshal(raw, &cfg); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields() // a typo like "fallbak" must fail loudly
+	if err := dec.Decode(&cfg); err != nil {
 		return nil, fmt.Errorf("config parse: %w", err)
 	}
 	if cfg.Listen == "" {
-		cfg.Listen = ":8080"
+		cfg.Listen = "127.0.0.1:8080"
 	}
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = defaultMaxBody
@@ -57,13 +67,28 @@ func validateAlias(name string, a Alias, all map[string]Alias) error {
 	if a.Model == "" {
 		return fmt.Errorf("alias %q: model is empty", name)
 	}
+	if a.APIKeyEnv != "" && !strings.HasPrefix(a.APIKeyEnv, apiKeyEnvPrefix) {
+		return fmt.Errorf("alias %q: api_key_env %q must start with %q", name, a.APIKeyEnv, apiKeyEnvPrefix)
+	}
 	u, err := url.Parse(a.Upstream)
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return fmt.Errorf("alias %q: upstream %q is not a valid base URL", name, a.Upstream)
 	}
+	// The upstream is a bare base URL. Anything else (credentials in the
+	// URL, a path, a query, a fragment) is a config mistake or an attempt
+	// to smuggle a different destination past review; reject it.
+	if u.User != nil {
+		return fmt.Errorf("alias %q: upstream must not contain userinfo", name)
+	}
+	if u.Path != "" && u.Path != "/" {
+		return fmt.Errorf("alias %q: upstream must not contain a path", name)
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("alias %q: upstream must not contain a query or fragment", name)
+	}
 	// Plain HTTP is allowed only towards loopback (local llama-server etc.).
 	// Anything remote must be HTTPS so keys and prompts are not sent in clear.
-	if u.Scheme == "http" && !isLoopback(u.Hostname()) {
+	if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
 		return fmt.Errorf("alias %q: http upstream %q is not loopback; use https", name, a.Upstream)
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
@@ -80,8 +105,34 @@ func validateAlias(name string, a Alias, all map[string]Alias) error {
 	return nil
 }
 
-func isLoopback(host string) bool {
-	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+// isLoopbackHost reports whether a hostname denotes this machine:
+// "localhost" (any case, optional trailing dot) or a loopback IP,
+// including the whole 127.0.0.0/8 range and IPv4-mapped IPv6 forms
+// such as ::ffff:127.0.0.1.
+func isLoopbackHost(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(host), ".")
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4.IsLoopback()
+	}
+	return ip.IsLoopback()
+}
+
+// listenIsLoopback reports whether a listen address binds loopback
+// only. An empty host (":8080") binds every interface and is NOT
+// loopback.
+func listenIsLoopback(listen string) bool {
+	host, _, err := net.SplitHostPort(listen)
+	if err != nil || host == "" {
+		return false
+	}
+	return isLoopbackHost(host)
 }
 
 // UpstreamKey returns the API key for an alias from the environment.
@@ -110,6 +161,10 @@ func clientKeyOK(rAuth string) bool {
 	if want == "" {
 		return true
 	}
-	got := strings.TrimPrefix(rAuth, "Bearer ")
+	// The "Bearer " scheme is mandatory; a bare key is not accepted.
+	got, ok := strings.CutPrefix(rAuth, "Bearer ")
+	if !ok {
+		return false
+	}
 	return constantTimeEqual(got, want)
 }
