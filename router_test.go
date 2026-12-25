@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -295,6 +297,12 @@ func TestIPAllowed(t *testing.T) {
 		{"2002:a9fe:a9fe::", dialAllowPrivate, false},
 		{"2001:0:a9fe:a9fe::", dialStrict, false},
 		{"2001:0:a9fe:a9fe::", dialAllowPrivate, false},
+		// Deprecated IPv4-compatible IPv6 (::/96) embeds one too —
+		// while ::1 itself stays a normal loopback address.
+		{"::a9fe:a9fe", dialStrict, false},
+		{"::a9fe:a9fe", dialAllowPrivate, false},
+		{"::1", dialLoopbackOnly, true},
+		{"::1", dialStrict, false},
 	}
 	for _, tc := range cases {
 		ip := net.ParseIP(tc.ip)
@@ -493,6 +501,175 @@ func TestSlowDripUpstreamHitsOverallDeadline(t *testing.T) {
 		// The overall deadline ended the relay despite the steady drip.
 	case <-time.After(5 * time.Second):
 		t.Fatal("slow-drip upstream was not cut off by the overall deadline")
+	}
+}
+
+func TestStreamFailureDoesNotAppendErrorJSON(t *testing.T) {
+	oldIdle := upstreamIdleTimeout
+	upstreamIdleTimeout = 200 * time.Millisecond
+	defer func() { upstreamIdleTimeout = oldIdle }()
+
+	stall := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: partial\n\n"))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done() // then silence until the router gives up
+	}))
+	defer stall.Close()
+	_, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: stall.URL, Model: "m"},
+	})
+	rec := postChat(t, h, `{"model":"main","stream":true,"messages":[]}`, "application/json", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (the status the client actually saw)", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "data: partial") {
+		t.Fatalf("body missing the streamed chunk: %q", body)
+	}
+	if strings.Contains(body, `"error"`) {
+		t.Fatalf("error JSON was appended to the committed stream body: %q", body)
+	}
+}
+
+func TestStalledErrorBodyDrainIsBounded(t *testing.T) {
+	oldIdle := upstreamIdleTimeout
+	upstreamIdleTimeout = 200 * time.Millisecond
+	defer func() { upstreamIdleTimeout = oldIdle }()
+
+	stall := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("partial error body"))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done() // body never finishes
+	}))
+	defer stall.Close()
+	_, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: stall.URL, Model: "m"},
+	})
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- postChat(t, h, `{"model":"main","messages":[]}`, "application/json", "")
+	}()
+	select {
+	case rec := <-done:
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502 after the bounded drain fails over", rec.Code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("draining a stalled 5xx body was not bounded by the idle timeout")
+	}
+}
+
+func TestMissingKeyEnvWarning(t *testing.T) {
+	t.Setenv("LLM_UPSTREAM_SET_FOR_TEST", "x")
+	cfg := &Config{Aliases: map[string]Alias{
+		"a": {Upstream: "http://127.0.0.1:1", Model: "m", APIKeyEnv: "LLM_UPSTREAM_SET_FOR_TEST"},
+		"b": {Upstream: "http://127.0.0.1:1", Model: "m", APIKeyEnv: "LLM_UPSTREAM_UNSET_FOR_TEST"},
+		"c": {Upstream: "http://127.0.0.1:1", Model: "m"},
+	}}
+	got := cfg.MissingKeyEnv()
+	if len(got) != 1 || !strings.Contains(got[0], "b (LLM_UPSTREAM_UNSET_FOR_TEST)") {
+		t.Fatalf("MissingKeyEnv = %v, want only alias b", got)
+	}
+}
+
+func TestLimitListenerCloseUnblocksAccept(t *testing.T) {
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ll := &limitListener{Listener: raw, sem: make(chan struct{}, 1), done: make(chan struct{})}
+	// Fill the single slot.
+	c1, err := net.Dial("tcp", raw.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	srvConn, err := ll.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvConn.Close()
+	// The next Accept blocks on the full semaphore...
+	acceptErr := make(chan error, 1)
+	go func() {
+		_, err := ll.Accept()
+		acceptErr <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	// ...until Close, which must release it immediately.
+	_ = ll.Close()
+	select {
+	case err := <-acceptErr:
+		if err == nil {
+			t.Fatal("blocked Accept returned nil error after Close")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("blocked Accept did not return after Close")
+	}
+}
+
+func TestBodyBudgetExhaustionReturns503(t *testing.T) {
+	old := totalBodyBudgetBytes
+	totalBodyBudgetBytes = 1 << 20 // exactly one routerWith-sized reservation
+	defer func() { totalBodyBudgetBytes = old }()
+
+	release := make(chan struct{})
+	hanging := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[]}`))
+	}))
+	defer hanging.Close()
+	_, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: hanging.URL, Model: "m"},
+	})
+	first := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		first <- postChat(t, h, `{"model":"main","messages":[]}`, "application/json", "")
+	}()
+	// Give the first request time to reserve the whole budget and
+	// block at the upstream; the second must then be refused.
+	time.Sleep(300 * time.Millisecond)
+	rec := postChat(t, h, `{"model":"main","messages":[]}`, "application/json", "")
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("second request status = %d, want 503 (body budget exhausted)", rec.Code)
+	}
+	close(release)
+	if rec := <-first; rec.Code != http.StatusOK {
+		t.Fatalf("first request status = %d, want 200", rec.Code)
+	}
+}
+
+func TestAuthFailuresAreLoggedByCount(t *testing.T) {
+	t.Setenv("ROUTER_API_KEY", "testkey1234567890")
+	var buf bytes.Buffer
+	oldOut, oldFlags := log.Writer(), log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	defer func() { log.SetOutput(oldOut); log.SetFlags(oldFlags) }()
+	authFailures.last = time.Time{} // force an immediate report
+
+	_, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: "http://127.0.0.1:1", Model: "m"},
+	})
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", rec.Code)
+	}
+	if !strings.Contains(buf.String(), "auth failures") || !strings.Contains(buf.String(), "status401=1") {
+		t.Fatalf("auth failure was not logged by count: %q", buf.String())
+	}
+	if strings.Contains(buf.String(), "Bearer") {
+		t.Fatalf("log line leaked header material: %q", buf.String())
 	}
 }
 

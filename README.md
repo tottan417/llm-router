@@ -62,16 +62,18 @@ change.
   its own connection pool, so a connection opened under
   `allow_private` can never be reused by a strict request.
 - **Bounded everything.** Request bodies have a size cap (configurable
-  up to a hard ceiling) and a 30s read deadline; total in-flight
-  requests are capped separately from the relay semaphore, which is
-  taken only after the body is read and validated (slowloris cannot
-  starve it); the listener itself caps simultaneous connections,
-  including ones still in their header phase; upstream streams have a
-  60s idle timeout wired to the request context, a 15-minute overall
-  cap per attempt (a steady drip cannot hold a slot forever), and a
-  64MiB size cap; writes to a stalled client time out per chunk and
-  the deadline is cleared before the connection returns to the
-  keep-alive pool. Only an allowlist of upstream response
+  up to a hard ceiling) and a 30s read deadline, and a global budget
+  caps the total body bytes held by all in-flight requests combined
+  (per-request caps alone would allow gigabytes at high concurrency);
+  total in-flight requests are capped separately from the relay
+  semaphore, which is taken only after the body is read and validated
+  (slowloris cannot starve it); the listener itself caps simultaneous
+  connections, including ones still in their header phase; upstream
+  streams have a 60s idle timeout wired to the request context, a
+  15-minute overall cap per attempt (a steady drip cannot hold a slot
+  forever), and a 64MiB size cap; writes to a stalled client time out
+  per chunk and the deadline is cleared before the connection returns
+  to the keep-alive pool. Only an allowlist of upstream response
   headers (`Content-Type`, `X-Request-Id`, `Retry-After`) is passed
   back, success responses are restricted to `application/json` /
   `text/event-stream`, and chat responses carry

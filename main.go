@@ -83,7 +83,6 @@ func main() {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
-	log.Printf("llm-router listening on %s, aliases=%v", cfg.Listen, cfg.AliasNames())
 	srv := &http.Server{
 		Addr:    cfg.Listen,
 		Handler: authMiddleware(mux),
@@ -103,14 +102,25 @@ func main() {
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
 	}()
+	for _, m := range cfg.MissingKeyEnv() {
+		log.Printf("WARNING: alias %s: the api_key_env variable is not set; that upstream will be called without a key.", m)
+	}
 	// The listener itself is capped: connections still in their
 	// header phase never reach a handler, so the in-flight semaphore
-	// cannot bound them — the accept queue has to.
+	// cannot bound them — the accept queue has to. Note the cap is
+	// TCP-wide: when it is saturated, health checks arriving on this
+	// listener are queued too, so deployments should bound
+	// connections at the front proxy as well (or health-check a
+	// separate listener).
 	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := srv.Serve(limitListener{ln, make(chan struct{}, maxListenerConns)}); err != nil && err != http.ErrServerClosed {
+	// Announced only after the bind succeeded: a port conflict must
+	// not be preceded by a "listening" line in the log.
+	log.Printf("llm-router listening on %s, aliases=%v", cfg.Listen, cfg.AliasNames())
+	ll := &limitListener{Listener: ln, sem: make(chan struct{}, maxListenerConns), done: make(chan struct{})}
+	if err := srv.Serve(ll); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
 }
@@ -119,21 +129,35 @@ func main() {
 // ones that never finish sending headers.
 const maxListenerConns = 2048
 
-// limitListener is a net.Listener that releases its slot when the
-// accepted connection closes.
+// limitListener is a net.Listener that admits at most len(sem)
+// simultaneous connections, releasing each slot when its connection
+// closes. Accept never wedges on a full semaphore: Close (called by
+// http.Server.Shutdown) closes done, and a blocked Accept returns at
+// once instead of waiting for existing connections to drain.
 type limitListener struct {
 	net.Listener
-	sem chan struct{}
+	sem       chan struct{}
+	done      chan struct{}
+	closeOnce sync.Once
 }
 
-func (l limitListener) Accept() (net.Conn, error) {
-	l.sem <- struct{}{}
+func (l *limitListener) Accept() (net.Conn, error) {
+	select {
+	case l.sem <- struct{}{}:
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
 	c, err := l.Listener.Accept()
 	if err != nil {
 		<-l.sem
 		return nil, err
 	}
 	return &limitConn{Conn: c, sem: l.sem}, nil
+}
+
+func (l *limitListener) Close() error {
+	l.closeOnce.Do(func() { close(l.done) })
+	return l.Listener.Close()
 }
 
 type limitConn struct {
