@@ -153,7 +153,7 @@ func routerWith(t *testing.T, aliases map[string]Alias) (*Router, http.Handler) 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/chat/completions", rt.handleChat)
 	mux.HandleFunc("/v1/models", rt.handleModels)
-	return rt, mux
+	return rt, authMiddleware(mux) // same wiring as main()
 }
 
 func postChat(t *testing.T, h http.Handler, body, contentType, auth string) *httptest.ResponseRecorder {
@@ -289,6 +289,12 @@ func TestIPAllowed(t *testing.T) {
 		{"0.1.2.3", dialStrict, false},
 		{"240.0.0.1", dialStrict, false},
 		{"198.18.0.5", dialStrict, false},
+		// 6to4 and Teredo embed an IPv4 address (here: the metadata
+		// IP) and are refused in every mode, like NAT64.
+		{"2002:a9fe:a9fe::", dialStrict, false},
+		{"2002:a9fe:a9fe::", dialAllowPrivate, false},
+		{"2001:0:a9fe:a9fe::", dialStrict, false},
+		{"2001:0:a9fe:a9fe::", dialAllowPrivate, false},
 	}
 	for _, tc := range cases {
 		ip := net.ParseIP(tc.ip)
@@ -444,6 +450,49 @@ func TestIdleTimeoutAbortsSilentUpstream(t *testing.T) {
 		// The relay aborted on the idle timeout instead of hanging.
 	case <-time.After(5 * time.Second):
 		t.Fatal("relay did not abort: idle timeout is not wired to the request context")
+	}
+}
+
+func TestSlowDripUpstreamHitsOverallDeadline(t *testing.T) {
+	oldIdle, oldMax := upstreamIdleTimeout, maxUpstreamDuration
+	upstreamIdleTimeout = 10 * time.Second // idle never fires: bytes keep coming
+	maxUpstreamDuration = 300 * time.Millisecond
+	defer func() { upstreamIdleTimeout, maxUpstreamDuration = oldIdle, oldMax }()
+
+	drip := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		f, _ := w.(http.Flusher)
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			default:
+			}
+			_, err := w.Write([]byte("x"))
+			if err != nil {
+				return
+			}
+			if f != nil {
+				f.Flush()
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}))
+	defer drip.Close()
+	_, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: drip.URL, Model: "m"},
+	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		postChat(t, h, `{"model":"main","messages":[]}`, "application/json", "")
+	}()
+	select {
+	case <-done:
+		// The overall deadline ended the relay despite the steady drip.
+	case <-time.After(5 * time.Second):
+		t.Fatal("slow-drip upstream was not cut off by the overall deadline")
 	}
 }
 
