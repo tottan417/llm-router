@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -111,13 +110,13 @@ func runSmoke(cfg *Config, aliasName string) int {
 		return 2
 	}
 	// Smoke talks to the upstream directly, but with exactly the
-	// router's client policy: no proxy variables, no redirect chasing,
-	// and the same post-resolution dial guard. A plain http.Client
-	// would follow a 307/308 and carry the upstream key and the prompt
-	// to whatever destination the upstream named.
-	client := newUpstreamClient()
+	// router's client policy for this alias's dial mode: no proxy
+	// variables, no redirect chasing, and the same post-resolution
+	// dial guard. A plain http.Client would follow a 307/308 and
+	// carry the upstream key and the prompt to whatever destination
+	// the upstream named.
+	client := newUpstreamClient(modeForAlias(alias))
 	client.Timeout = 120 * time.Second
-	ctx := withDialMode(context.Background(), alias)
 	failures := 0
 	for _, tc := range smokeCases() {
 		body := map[string]any{}
@@ -127,7 +126,7 @@ func runSmoke(cfg *Config, aliasName string) int {
 		body["model"] = alias.Model
 		raw, _ := json.Marshal(body)
 		url := strings.TrimSuffix(alias.Upstream, "/") + "/v1/chat/completions"
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(raw))
+		req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(raw))
 		if err != nil {
 			fmt.Printf("FAIL %s: build request: %v\n", tc.name, err)
 			failures++
