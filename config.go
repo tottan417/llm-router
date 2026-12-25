@@ -25,6 +25,10 @@ type Alias struct {
 	Model     string `json:"model"`       // model name sent to the upstream
 	APIKeyEnv string `json:"api_key_env"` // env var holding the upstream key (never the key itself)
 	Fallback  string `json:"fallback"`    // alias name to retry with on upstream failure, "" = none
+	// AllowPrivate opts this upstream into resolving to private/CGNAT
+	// addresses (e.g. a GPU box on the LAN). Link-local addresses
+	// (cloud metadata) stay refused for every alias.
+	AllowPrivate bool `json:"allow_private,omitempty"`
 }
 
 type Config struct {
@@ -46,6 +50,9 @@ func LoadConfig(path string) (*Config, error) {
 	if err := dec.Decode(&cfg); err != nil {
 		return nil, fmt.Errorf("config parse: %w", err)
 	}
+	if dec.More() {
+		return nil, fmt.Errorf("config parse: trailing data after the JSON object")
+	}
 	if cfg.Listen == "" {
 		cfg.Listen = "127.0.0.1:8080"
 	}
@@ -56,6 +63,9 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("config: no aliases defined")
 	}
 	for name, a := range cfg.Aliases {
+		if len(name) > 64 || !validAliasChars(name) {
+			return nil, fmt.Errorf("alias name %q: use 1-64 chars of [A-Za-z0-9._-]", name)
+		}
 		if err := validateAlias(name, a, cfg.Aliases); err != nil {
 			return nil, err
 		}
@@ -67,8 +77,8 @@ func validateAlias(name string, a Alias, all map[string]Alias) error {
 	if a.Model == "" {
 		return fmt.Errorf("alias %q: model is empty", name)
 	}
-	if a.APIKeyEnv != "" && !strings.HasPrefix(a.APIKeyEnv, apiKeyEnvPrefix) {
-		return fmt.Errorf("alias %q: api_key_env %q must start with %q", name, a.APIKeyEnv, apiKeyEnvPrefix)
+	if a.APIKeyEnv != "" && (!strings.HasPrefix(a.APIKeyEnv, apiKeyEnvPrefix) || len(a.APIKeyEnv) == len(apiKeyEnvPrefix)) {
+		return fmt.Errorf("alias %q: api_key_env %q must be %s followed by a name", name, a.APIKeyEnv, apiKeyEnvPrefix)
 	}
 	u, err := url.Parse(a.Upstream)
 	if err != nil || u.Scheme == "" || u.Host == "" {
@@ -153,18 +163,9 @@ func (c *Config) AliasNames() []string {
 	return names
 }
 
-// clientKeyOK reports whether the router's own API key check passes.
-// The expected key comes from ROUTER_API_KEY; if it is unset the router
-// runs open (and says so at startup) for local-only use.
-func clientKeyOK(rAuth string) bool {
-	want := os.Getenv("ROUTER_API_KEY")
-	if want == "" {
-		return true
-	}
-	// The "Bearer " scheme is mandatory; a bare key is not accepted.
-	got, ok := strings.CutPrefix(rAuth, "Bearer ")
-	if !ok {
-		return false
-	}
-	return constantTimeEqual(got, want)
+// parseUpstream parses an alias's upstream base URL. Callers that only
+// need the hostname (dial-mode classification) use this instead of
+// re-parsing; configuration validation happens in validateAlias.
+func parseUpstream(raw string) (*url.URL, error) {
+	return url.Parse(raw)
 }
