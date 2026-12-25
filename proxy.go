@@ -299,9 +299,16 @@ func dialContextFor(mode dialMode) func(ctx context.Context, network, addr strin
 //     entirely.
 func newUpstreamClient(mode dialMode) *http.Client {
 	tr := &http.Transport{
-		Proxy:                 nil,
-		DialContext:           dialContextFor(mode),
+		Proxy:       nil,
+		DialContext: dialContextFor(mode),
+		// MaxIdleConnsPerHost matters as much as the global cap:
+		// left at the default (2), a router relaying to essentially
+		// ONE upstream host would open a fresh connection — and pay
+		// a fresh TLS handshake — for almost every request beyond
+		// two concurrent, defeating the pooling this transport
+		// exists for.
 		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   32,
 		IdleConnTimeout:       90 * time.Second,
 		ResponseHeaderTimeout: 120 * time.Second,
 		// A zero TLSHandshakeTimeout is UNLIMITED (the defaults of
