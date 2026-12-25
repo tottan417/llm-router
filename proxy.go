@@ -320,9 +320,13 @@ func (rt *Router) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 	used := ""
 	lastStatus := 0
+	sent := false
 	for i, at := range attempts {
-		status, retryable, err := rt.tryAlias(w, r, at.alias, body)
+		status, s, retryable, err := rt.tryAlias(w, r, at.alias, body)
 		lastStatus = status
+		if s {
+			sent = true
+		}
 		if err == nil {
 			used = at.name
 			break
@@ -332,9 +336,17 @@ func (rt *Router) handleChat(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
+	if used == "" && sent {
+		// The response already started streaming and then failed.
+		// Appending an error JSON here would corrupt the body the
+		// client is parsing (a second WriteHeader is ignored by
+		// net/http, but the body write is NOT), so the stream simply
+		// ends. The summary line records the status the client
+		// actually saw; the attempt line above carries the reason.
+		log.Printf("chat alias=%s used=- status=%d ms=%d incomplete=true", safeAliasForLog(aliasName), lastStatus, time.Since(start).Milliseconds())
+		return
+	}
 	if used == "" {
-		// If headers were already sent by a failed streaming attempt,
-		// this write is a no-op; the client sees the stream end.
 		writeJSONError(w, http.StatusBadGateway, "upstream unavailable")
 		lastStatus = http.StatusBadGateway
 	}
@@ -365,14 +377,17 @@ func (rt *Router) handleModels(w http.ResponseWriter, r *http.Request) {
 }
 
 // tryAlias sends the request to one alias's upstream and, on a 2xx-4xx
-// response, streams it back. It reports whether a failure is worth
-// retrying against the fallback (transport errors, response timeouts
-// and upstream 5xx are; a response already streaming to the client is
-// not, because bytes may already have reached the caller).
-func (rt *Router) tryAlias(w http.ResponseWriter, r *http.Request, alias Alias, body []byte) (int, bool, error) {
+// response, streams it back. It returns the upstream status, whether
+// the response had already been committed to the client (headers
+// sent — after that point an error body must NOT be appended), and
+// whether a failure is worth retrying against the fallback (transport
+// errors, response timeouts and upstream 5xx are; a response already
+// streaming to the client is not, because bytes may already have
+// reached the caller).
+func (rt *Router) tryAlias(w http.ResponseWriter, r *http.Request, alias Alias, body []byte) (int, bool, bool, error) {
 	newBody, err := rewriteModel(body, alias.Model)
 	if err != nil {
-		return 0, false, fmt.Errorf("rewrite body: %w", err)
+		return 0, false, false, fmt.Errorf("rewrite body: %w", err)
 	}
 	url := strings.TrimSuffix(alias.Upstream, "/") + "/v1/chat/completions"
 	// The cancellable context is created BEFORE the request, and the
@@ -385,7 +400,7 @@ func (rt *Router) tryAlias(w http.ResponseWriter, r *http.Request, alias Alias, 
 	defer cancel()
 	upReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(newBody))
 	if err != nil {
-		return 0, false, err
+		return 0, false, false, err
 	}
 	upReq.Header.Set("Content-Type", "application/json")
 	upReq.Header.Set("Accept", r.Header.Get("Accept"))
@@ -398,18 +413,25 @@ func (rt *Router) tryAlias(w http.ResponseWriter, r *http.Request, alias Alias, 
 	}
 	resp, err := rt.clientFor(modeForAlias(alias)).Do(upReq)
 	if err != nil {
-		return 0, true, err
+		return 0, false, true, err
 	}
 	defer resp.Body.Close()
+	// The idle timer starts NOW, before any body handling: the
+	// bounded drains below (5xx, unexpected content type) read the
+	// body too, and an upstream that sends headers and then stalls
+	// must not hold this attempt until the overall deadline.
+	// relayBody keeps resetting the same timer per chunk.
+	timer := time.AfterFunc(upstreamIdleTimeout, cancel)
+	defer timer.Stop()
 	// A declared length already over the cap fails here instead of
 	// after streaming megabytes nobody will keep. (Chunked responses
 	// have no declared length; relayBody's counter covers those.)
 	if resp.ContentLength > maxResponseBytes {
-		return resp.StatusCode, true, fmt.Errorf("upstream declared content length %d over cap %d", resp.ContentLength, maxResponseBytes)
+		return resp.StatusCode, false, true, fmt.Errorf("upstream declared content length %d over cap %d", resp.ContentLength, maxResponseBytes)
 	}
 	if resp.StatusCode >= 500 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
-		return resp.StatusCode, true, fmt.Errorf("upstream status %d", resp.StatusCode)
+		return resp.StatusCode, false, true, fmt.Errorf("upstream status %d", resp.StatusCode)
 	}
 	// On a success response, only the two media types a chat API
 	// legitimately returns are relayed. Anything else (an HTML error
@@ -422,7 +444,7 @@ func (rt *Router) tryAlias(w http.ResponseWriter, r *http.Request, alias Alias, 
 		mt, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 		if mt != "application/json" && mt != "text/event-stream" {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
-			return resp.StatusCode, true, fmt.Errorf("upstream returned unexpected content type %q", mt)
+			return resp.StatusCode, false, true, fmt.Errorf("upstream returned unexpected content type %q", mt)
 		}
 	}
 	// Only a small allowlist of upstream response headers is passed
@@ -435,17 +457,14 @@ func (rt *Router) tryAlias(w http.ResponseWriter, r *http.Request, alias Alias, 
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	// From here the upstream body must keep moving: the timer cancels
-	// the request context created above, and relayBody resets it on
-	// every chunk read.
-	timer := time.AfterFunc(upstreamIdleTimeout, cancel)
-	defer timer.Stop()
+	// From here the response is committed to the client (sent=true):
+	// if relayBody fails, the caller must not append an error body.
 	if err := relayBody(w, resp, timer); err != nil {
 		// The status (and possibly bytes) already went out; a fallback
 		// cannot take them back, so this failure is final.
-		return resp.StatusCode, false, err
+		return resp.StatusCode, true, false, err
 	}
-	return resp.StatusCode, false, nil
+	return resp.StatusCode, true, false, nil
 }
 
 var responseHeaderAllowlist = []string{
