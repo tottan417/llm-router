@@ -90,6 +90,15 @@ func main() {
 	if os.Getenv("ROUTER_HEALTH_LISTEN") == "" {
 		mux.HandleFunc("/healthz", healthzHandler)
 	}
+	// Catch-all: an unknown path gets the same treatment as every
+	// other pre-read rejection — a JSON body and a promptly closed
+	// connection — instead of net/http's default plain-text 404,
+	// whose unread-body drain would hold the connection just the
+	// same. (Authentication still runs first: the mux sits behind
+	// authMiddleware.)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		writeJSONErrorClose(w, r, http.StatusNotFound, "not found")
+	})
 	srv := &http.Server{
 		Addr:    cfg.Listen,
 		Handler: authMiddleware(mux),
@@ -217,10 +226,23 @@ func main() {
 		hll := &limitListener{Listener: hln, sem: make(chan struct{}, 256), done: make(chan struct{})}
 		log.Printf("health listener on %s (separate from the main listener)", healthAddr)
 		go func() {
+			if ctx.Err() != nil { // same startup-window guard as the main server
+				_ = hs.Close()
+				return
+			}
 			if err := hs.Serve(hll); err != nil && err != http.ErrServerClosed {
 				log.Printf("health listener stopped: %v", err)
 			}
 		}()
+	}
+	// A signal that arrived during startup has already run the
+	// shutdown goroutine — against servers that were not serving
+	// yet, which makes its Shutdown calls no-ops. Do not then start
+	// serving into a process that believes it is stopping.
+	if ctx.Err() != nil {
+		_ = ln.Close()
+		log.Printf("shutdown requested during startup; exiting")
+		return
 	}
 	ll := &limitListener{Listener: ln, sem: make(chan struct{}, maxListenerConns), done: make(chan struct{})}
 	if tlsCert != "" {

@@ -158,6 +158,9 @@ func routerWith(t *testing.T, aliases map[string]Alias) (*Router, http.Handler) 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/chat/completions", rt.handleChat)
 	mux.HandleFunc("/v1/models", rt.handleModels)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		writeJSONErrorClose(w, r, http.StatusNotFound, "not found")
+	})
 	return rt, authMiddleware(mux) // same wiring as main()
 }
 
@@ -1066,6 +1069,66 @@ func TestEmptyHostnameUpstreamRejected(t *testing.T) {
 	}
 	if _, err := LoadConfig(p); err == nil {
 		t.Fatal("upstream with an empty hostname was accepted")
+	}
+}
+
+func TestHealthzBypassEndsWithSeparateHealthListener(t *testing.T) {
+	_, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: "http://127.0.0.1:1", Model: "m"},
+	})
+	// Without ROUTER_HEALTH_LISTEN the path skips auth (the test
+	// mux has no /healthz handler, so it lands on the catch-all:
+	// what matters is that it is NOT a 401).
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	req.Host = "127.0.0.1:8080"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code == http.StatusUnauthorized {
+		t.Fatal("/healthz was auth-checked without a separate health listener")
+	}
+	// With one configured, the bypass is gone. Keyless, the request
+	// lands on the catch-all: a JSON 404 on a promptly closed
+	// connection — not net/http's default 404 with its 30s drain.
+	t.Setenv("ROUTER_HEALTH_LISTEN", "127.0.0.1:9999")
+	req = httptest.NewRequest(http.MethodPost, "/healthz", strings.NewReader(""))
+	req.Host = "127.0.0.1:8080"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404 once ROUTER_HEALTH_LISTEN is set", rec.Code)
+	}
+	if got := rec.Header().Get("Connection"); got != "close" {
+		t.Fatalf("Connection = %q, want close", got)
+	}
+	// And with a key configured it is auth-checked like any path.
+	t.Setenv("ROUTER_API_KEY", "testkey1234567890")
+	req = httptest.NewRequest(http.MethodPost, "/healthz", strings.NewReader(""))
+	req.Host = "127.0.0.1:8080"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401 with a key configured", rec.Code)
+	}
+}
+
+func TestUnknownPath404Closes(t *testing.T) {
+	t.Setenv("ROUTER_API_KEY", "testkey1234567890")
+	_, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: "http://127.0.0.1:1", Model: "m"},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/nope", strings.NewReader("x"))
+	req.Host = "127.0.0.1:8080"
+	req.Header.Set("Authorization", "Bearer testkey1234567890")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+		t.Fatalf("Content-Type = %q, want application/json", ct)
+	}
+	if got := rec.Header().Get("Connection"); got != "close" {
+		t.Fatalf("Connection = %q, want close", got)
 	}
 }
 
