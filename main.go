@@ -9,8 +9,8 @@
 //     this one binary
 //   - upstreams are reachable only through configured aliases; remote
 //     upstreams must be HTTPS, plain HTTP is loopback-only
-//   - API keys live in environment variables, never in the config file,
-//     and are never written to logs
+//   - API keys live in environment variables or key files, never in
+//     the config file, and are never written to logs
 //   - the client's router key is never forwarded upstream
 //   - a candidate model is promoted only after `smoke` passes
 package main
@@ -53,11 +53,27 @@ func main() {
 	if err != nil {
 		log.Fatal("config error: ", err)
 	}
+	// The router's own key comes from ROUTER_API_KEY, or from the
+	// file ROUTER_API_KEY_FILE names — a secret mount keeps the key
+	// out of the process environment, where any child process (or
+	// a reader of /proc/<pid>/environ) could lift it. Both sources
+	// together are refused: which key a client must present must
+	// never be ambiguous.
+	if os.Getenv("ROUTER_API_KEY") != "" && os.Getenv("ROUTER_API_KEY_FILE") != "" {
+		log.Fatal("refusing to start: set only one of ROUTER_API_KEY and ROUTER_API_KEY_FILE.")
+	}
+	if path := os.Getenv("ROUTER_API_KEY_FILE"); path != "" {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			log.Fatal("refusing to start: cannot read ROUTER_API_KEY_FILE: ", err)
+		}
+		routerKey = strings.TrimRight(string(raw), "\r\n")
+	}
 	// A key that is only whitespace, padded, or very short is treated
 	// as a configuration error, not as a weak-but-working key. Length
 	// is counted in characters, not bytes.
-	if key := os.Getenv("ROUTER_API_KEY"); key != "" && (strings.TrimSpace(key) != key || utf8.RuneCountInString(key) < 16) {
-		log.Fatal("refusing to start: ROUTER_API_KEY is whitespace, padded, or shorter than 16 characters. Set a long random key or unset it.")
+	if key := effectiveRouterKey(); key != "" && (strings.TrimSpace(key) != key || utf8.RuneCountInString(key) < 16) {
+		log.Fatal("refusing to start: the router key is whitespace, padded, or shorter than 16 characters. Set a long random key or unset it.")
 	}
 	// TLS is optional and configured as a pair; half a pair is a
 	// configuration error, not a silent plain-HTTP start.
@@ -69,11 +85,11 @@ func main() {
 	// from other machines. Binding a non-loopback address without a
 	// router key is a startup error, not a warning. ROUTER_ALLOW_OPEN=1
 	// is the explicit escape hatch for a trusted, firewalled network.
-	if os.Getenv("ROUTER_API_KEY") == "" && !listenIsLoopback(cfg.Listen) && os.Getenv("ROUTER_ALLOW_OPEN") != "1" {
-		log.Fatalf("refusing to start: listen address %q is not loopback and ROUTER_API_KEY is not set. "+
-			"Set ROUTER_API_KEY, bind 127.0.0.1, or set ROUTER_ALLOW_OPEN=1 if this network is fully trusted.", cfg.Listen)
+	if effectiveRouterKey() == "" && !listenIsLoopback(cfg.Listen) && os.Getenv("ROUTER_ALLOW_OPEN") != "1" {
+		log.Fatalf("refusing to start: listen address %q is not loopback and no router key is set. "+
+			"Set ROUTER_API_KEY (or ROUTER_API_KEY_FILE), bind 127.0.0.1, or set ROUTER_ALLOW_OPEN=1 if this network is fully trusted.", cfg.Listen)
 	}
-	if os.Getenv("ROUTER_API_KEY") == "" {
+	if effectiveRouterKey() == "" {
 		if listenIsLoopback(cfg.Listen) {
 			log.Print("WARNING: ROUTER_API_KEY is not set; the router accepts any caller on this loopback address.")
 		} else {
@@ -113,10 +129,25 @@ func main() {
 		// deliberately no WriteTimeout, because SSE streams are
 		// long-lived, and the handler never reads the request again
 		// once the body is in.
-		ReadTimeout:       30 * time.Second,
-		ReadHeaderTimeout: 30 * time.Second,
+		ReadTimeout: 30 * time.Second,
+		// ReadHeaderTimeout is much shorter than ReadTimeout: a
+		// request's headers are a few hundred bytes sent at once,
+		// and the header phase is exactly where an UNAUTHENTICATED
+		// connection can be held — no handler, no semaphore, only
+		// the listener cap stands behind it. Five seconds is
+		// generous for any real client and cuts the time one
+		// connection can squat in that phase sixfold; the per-source
+		// cap in limitListener bounds how many slots one address
+		// can squat on at all.
+		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    1 << 20,
+		// DisableGeneralOptionsHandler: net/http otherwise answers
+		// "OPTIONS *" itself, ABOVE the handler — no auth, no
+		// logging, a free liveness oracle for anyone who can reach
+		// the port. Disabled, the request lands on the mux like any
+		// other and is auth-checked (401 without the key).
+		DisableGeneralOptionsHandler: true,
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -141,7 +172,7 @@ func main() {
 		wg.Wait()
 	}()
 	for _, m := range cfg.MissingKeyEnv() {
-		log.Printf("WARNING: alias %s: the api_key_env variable is not set; that upstream will be called without a key.", m)
+		log.Printf("WARNING: alias %s: its configured key source is unset, empty or unreadable; that upstream will be called without a key.", m)
 	}
 	// A large max_body_bytes against the fixed total body budget
 	// silently collapses concurrency (at 64MiB, eight requests
@@ -196,7 +227,7 @@ func main() {
 	// listenIsLoopback trusts the name "localhost", but /etc/hosts or
 	// a container resolver can point that name at a non-loopback
 	// address. An unauthenticated router bound there must not start.
-	if os.Getenv("ROUTER_API_KEY") == "" && os.Getenv("ROUTER_ALLOW_OPEN") != "1" {
+	if effectiveRouterKey() == "" && os.Getenv("ROUTER_ALLOW_OPEN") != "1" {
 		if ta, ok := ln.Addr().(*net.TCPAddr); ok && ta.IP != nil && !ta.IP.IsLoopback() {
 			_ = ln.Close()
 			log.Fatalf("refusing to start: %q resolved to non-loopback address %s and ROUTER_API_KEY is not set.", cfg.Listen, ta.IP)
@@ -230,9 +261,9 @@ func main() {
 			w.Header().Set("X-Content-Type-Options", "nosniff")
 			writeJSONErrorClose(w, r, http.StatusNotFound, "not found")
 		})
-		hs := &http.Server{Handler: healthMux, ReadTimeout: 30 * time.Second, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second}
+		hs := &http.Server{Handler: healthMux, ReadTimeout: 30 * time.Second, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second, DisableGeneralOptionsHandler: true}
 		healthSrv.Store(hs)
-		hll := &limitListener{Listener: hln, sem: make(chan struct{}, 256), done: make(chan struct{})}
+		hll := &limitListener{Listener: hln, sem: make(chan struct{}, 256), done: make(chan struct{}), perIP: map[string]int{}, perIPMax: 64}
 		log.Printf("health listener on %s (separate from the main listener)", healthAddr)
 		go func() {
 			if ctx.Err() != nil { // same startup-window guard as the main server
@@ -253,7 +284,7 @@ func main() {
 		log.Printf("shutdown requested during startup; exiting")
 		return
 	}
-	ll := &limitListener{Listener: ln, sem: make(chan struct{}, maxListenerConns), done: make(chan struct{})}
+	ll := &limitListener{Listener: ln, sem: make(chan struct{}, maxListenerConns), done: make(chan struct{}), perIP: map[string]int{}, perIPMax: maxConnsPerSource}
 	if tlsCert != "" {
 		err = srv.ServeTLS(ll, tlsCert, tlsKey)
 	} else {
@@ -288,9 +319,19 @@ func healthzHandler(w http.ResponseWriter, r *http.Request) {
 // ones that never finish sending headers.
 const maxListenerConns = 2048
 
+// maxConnsPerSource bounds how many of those connections ONE source
+// address may hold. The global cap alone does not stop a lockout:
+// a single unauthenticated address could otherwise take all 2048
+// slots with slow or idle connections and leave nothing for
+// legitimate clients. 128 is far above anything one real client
+// needs (browsers pool ~6 per host; API clients a handful) and far
+// below the global cap.
+const maxConnsPerSource = 128
+
 // limitListener is a net.Listener that admits at most len(sem)
-// simultaneous connections, releasing each slot when its connection
-// closes. Accept never wedges on a full semaphore: Close (called by
+// simultaneous connections — and at most perIPMax of them from one
+// source address — releasing each slot when its connection closes.
+// Accept never wedges on a full semaphore: Close (called by
 // http.Server.Shutdown) closes done, and a blocked Accept returns at
 // once instead of waiting for existing connections to drain.
 type limitListener struct {
@@ -298,20 +339,51 @@ type limitListener struct {
 	sem       chan struct{}
 	done      chan struct{}
 	closeOnce sync.Once
+	perIP     map[string]int
+	perIPMax  int
+	mu        sync.Mutex
 }
 
 func (l *limitListener) Accept() (net.Conn, error) {
-	select {
-	case l.sem <- struct{}{}:
-	case <-l.done:
-		return nil, net.ErrClosed
+	for {
+		select {
+		case l.sem <- struct{}{}:
+		case <-l.done:
+			return nil, net.ErrClosed
+		}
+		c, err := l.Listener.Accept()
+		if err != nil {
+			<-l.sem
+			return nil, err
+		}
+		key := sourceHost(c.RemoteAddr().String())
+		l.mu.Lock()
+		if l.perIP == nil {
+			l.perIP = map[string]int{}
+		}
+		if l.perIPMax > 0 && l.perIP[key] >= l.perIPMax {
+			// Over this source's share: refuse the connection
+			// outright and keep accepting. Looping here is
+			// deliberate — returning the connection would hand
+			// the server a live socket it believes is usable,
+			// and returning an error would stop the listener.
+			l.mu.Unlock()
+			_ = c.Close()
+			<-l.sem
+			continue
+		}
+		l.perIP[key]++
+		l.mu.Unlock()
+		return &limitConn{Conn: c, sem: l.sem, onClose: func() {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			if l.perIP[key] <= 1 {
+				delete(l.perIP, key)
+			} else {
+				l.perIP[key]--
+			}
+		}}, nil
 	}
-	c, err := l.Listener.Accept()
-	if err != nil {
-		<-l.sem
-		return nil, err
-	}
-	return &limitConn{Conn: c, sem: l.sem}, nil
 }
 
 func (l *limitListener) Close() error {
@@ -321,12 +393,18 @@ func (l *limitListener) Close() error {
 
 type limitConn struct {
 	net.Conn
-	sem  chan struct{}
-	once sync.Once
+	sem     chan struct{}
+	once    sync.Once
+	onClose func()
 }
 
 func (c *limitConn) Close() error {
 	err := c.Conn.Close()
-	c.once.Do(func() { <-c.sem })
+	c.once.Do(func() {
+		<-c.sem
+		if c.onClose != nil {
+			c.onClose()
+		}
+	})
 	return err
 }
