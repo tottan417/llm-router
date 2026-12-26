@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -1175,5 +1176,196 @@ func TestModelsEndpoint(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"main"`) {
 		t.Errorf("GET /v1/models = %d %s, want 200 listing main", rec.Code, rec.Body.String())
+	}
+}
+
+// --- round 15: source caps, OPTIONS *, upstream 101, key files ---
+
+func TestLimitListenerPerSourceCap(t *testing.T) {
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ll := &limitListener{Listener: raw, sem: make(chan struct{}, 16), done: make(chan struct{}), perIPMax: 2}
+	defer ll.Close()
+	accepted := make(chan net.Conn, 8)
+	go func() {
+		for {
+			c, err := ll.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- c
+		}
+	}()
+	dial := func() net.Conn {
+		c, err := net.Dial("tcp", raw.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	c1, c2 := dial(), dial()
+	a1 := <-accepted
+	a2 := <-accepted
+	defer a2.Close()
+	defer c1.Close()
+	defer c2.Close()
+	// A third connection from the same source is refused: the
+	// listener closes it instead of handing it to the server.
+	c3 := dial()
+	defer c3.Close()
+	_ = c3.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, err = c3.Read(make([]byte, 1))
+	if err == nil {
+		t.Fatal("third connection from one source was admitted")
+	}
+	if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		t.Fatal("third connection was left open, not refused")
+	}
+	// Freeing one of the source's slots admits the next connection.
+	a1.Close()
+	c4 := dial()
+	defer c4.Close()
+	select {
+	case a4 := <-accepted:
+		a4.Close()
+	case <-time.After(2 * time.Second):
+		t.Fatal("connection after a freed slot was not admitted")
+	}
+}
+
+func TestOptionsStarGoesThroughAuth(t *testing.T) {
+	t.Setenv("ROUTER_API_KEY", "testkey1234567890")
+	_, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: "http://127.0.0.1:1", Model: "m"},
+	})
+	srv := httptest.NewUnstartedServer(h)
+	srv.Config.DisableGeneralOptionsHandler = true // the flag main() sets
+	srv.Start()
+	defer srv.Close()
+	conn, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := fmt.Fprintf(conn, "OPTIONS * HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// With net/http's general handler this would be a free 200;
+	// routed through the mux it is an auth rejection like any
+	// other unauthenticated request.
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("OPTIONS * status = %d, want 401", resp.StatusCode)
+	}
+}
+
+func TestUpstream101Rejected(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				if req, err := http.ReadRequest(br); err == nil {
+					_, _ = io.Copy(io.Discard, req.Body)
+				}
+				_, _ = fmt.Fprintf(c, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nContent-Type: application/json\r\n\r\n")
+				time.Sleep(100 * time.Millisecond)
+			}(c)
+		}
+	}()
+	_, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: "http://" + ln.Addr().String(), Model: "m"},
+	})
+	rec := postChat(t, h, `{"model":"main","messages":[]}`, "application/json", "")
+	if rec.Code != http.StatusBadGateway {
+		t.Errorf("status = %d, want 502 for an upstream 101", rec.Code)
+	}
+}
+
+func TestPerSourceInflightCap(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	releaseUp := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		<-releaseUp
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer up.Close()
+	rt, h := routerWith(t, map[string]Alias{
+		"main": {Upstream: up.URL, Model: "m"},
+	})
+	rt.perSource = newSourceLimiter(1)
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- postChat(t, h, `{"model":"main","messages":[]}`, "application/json", "") }()
+	<-entered // the first request now holds the only per-source slot
+	rec2 := postChat(t, h, `{"model":"main","messages":[]}`, "application/json", "")
+	if rec2.Code != http.StatusServiceUnavailable {
+		t.Errorf("second request status = %d, want 503 (per-source cap)", rec2.Code)
+	}
+	close(releaseUp)
+	if rec1 := <-done; rec1.Code != http.StatusOK {
+		t.Errorf("first request status = %d, want 200", rec1.Code)
+	}
+}
+
+func TestAPIKeyFile(t *testing.T) {
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "key.txt")
+	if err := os.WriteFile(keyPath, []byte("file-key-1234567890\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf(`{"aliases":{"main":{"upstream":"http://127.0.0.1:9000","model":"m","api_key_file":%q}}}`, keyPath)
+	cfg, err := LoadConfig(writeConfig(t, body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Aliases["main"].UpstreamKey(); got != "file-key-1234567890" {
+		t.Errorf("UpstreamKey = %q, want the file contents trimmed", got)
+	}
+	if m := cfg.MissingKeyEnv(); len(m) != 0 {
+		t.Errorf("MissingKeyEnv = %v, want empty", m)
+	}
+	both := fmt.Sprintf(`{"aliases":{"main":{"upstream":"http://127.0.0.1:9000","model":"m","api_key_env":"LLM_UPSTREAM_X","api_key_file":%q}}}`, keyPath)
+	if _, err := LoadConfig(writeConfig(t, both)); err == nil {
+		t.Error("api_key_env and api_key_file together were accepted")
+	}
+	missing := fmt.Sprintf(`{"aliases":{"main":{"upstream":"http://127.0.0.1:9000","model":"m","api_key_file":%q}}}`, filepath.Join(dir, "nope"))
+	cfg2, err := LoadConfig(writeConfig(t, missing))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg2.Aliases["main"].UpstreamKey(); got != "" {
+		t.Errorf("UpstreamKey for a missing file = %q, want empty", got)
+	}
+	if m := cfg2.MissingKeyEnv(); len(m) != 1 {
+		t.Errorf("MissingKeyEnv = %v, want the alias flagged", m)
+	}
+}
+
+func TestRouterKeyVariable(t *testing.T) {
+	old := routerKey
+	defer func() { routerKey = old }()
+	routerKey = "file-loaded-key-123456"
+	if !clientKeyOK("Bearer file-loaded-key-123456") {
+		t.Error("key loaded from a file was not accepted")
+	}
+	if clientKeyOK("Bearer something-else-123456") {
+		t.Error("a wrong key was accepted")
 	}
 }

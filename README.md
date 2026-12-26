@@ -24,11 +24,14 @@ change.
   configured aliases. Remote upstreams must be HTTPS; plain HTTP is
   accepted for loopback only (local llama-server etc.).
 - **Keys stay out of files and logs.** The router's own key comes from
-  `ROUTER_API_KEY`; each alias's upstream key comes from the env var
-  named by `api_key_env`, which must start with `LLM_UPSTREAM_` so a
-  config can never point at an unrelated secret (e.g.
-  `AWS_SECRET_ACCESS_KEY`) and ship it upstream. Neither key is ever
-  logged, and the client's router key is never forwarded upstream.
+  `ROUTER_API_KEY`, or from the file `ROUTER_API_KEY_FILE` names (a
+  secret mount keeps it out of the process environment); each alias's
+  upstream key comes from the env var named by `api_key_env`, which
+  must start with `LLM_UPSTREAM_` so a config can never point at an
+  unrelated secret (e.g. `AWS_SECRET_ACCESS_KEY`) and ship it
+  upstream, or from the file named by `api_key_file`. The two sources
+  are mutually exclusive per key. Neither key is ever logged, and the
+  client's router key is never forwarded upstream.
 - **Fail closed.** The default listen address is `127.0.0.1:8080`.
   Binding a non-loopback address without `ROUTER_API_KEY` set is a
   startup error (`ROUTER_ALLOW_OPEN=1` is the explicit escape hatch
@@ -70,7 +73,15 @@ change.
   (slowloris cannot starve the relay itself, though a slow sender
   can hold one body-budget reservation for at most the 30s
   body-read window); the listener itself caps simultaneous
-  connections, including ones still in their header phase; upstream
+  connections — globally and per source address, so one
+  unauthenticated address cannot take every slot — including ones
+  still in their header phase, which itself times out after 5s;
+  one source may also hold at most half of the relay semaphore, so
+  a single runaway client cannot starve the others; an upstream
+  that answers 101 (a protocol switch this router does not speak)
+  is treated as an upstream failure, never relayed; `OPTIONS *` is
+  answered by the router's own mux (auth included), not by
+  net/http's built-in handler above it; upstream
   streams have a 60s idle timeout wired to the request context, a
   15-minute overall cap per attempt (a steady drip cannot hold a slot
   forever), and a 64MiB size cap; writes to a stalled client time out
@@ -168,3 +179,8 @@ export LLM_UPSTREAM_FAST_API_KEY='...'   # if referenced by api_key_env
 - `ROUTER_API_KEY` must be at least 16 characters and unpadded;
   anything weaker is a startup error. Requests carrying more than one
   `Authorization` header are refused.
+- **Per-source caps see the TCP peer.** Connection and relay caps
+  are counted per peer address, and request logs carry it as
+  `remote=`. Behind a front proxy the peer is the proxy itself:
+  read per-client attribution from the proxy's logs there, and let
+  the proxy enforce per-client connection limits.

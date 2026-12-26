@@ -25,7 +25,14 @@ type Alias struct {
 	Upstream  string `json:"upstream"`    // base URL, e.g. http://127.0.0.1:8080 (no path)
 	Model     string `json:"model"`       // model name sent to the upstream
 	APIKeyEnv string `json:"api_key_env"` // env var holding the upstream key (never the key itself)
-	Fallback  string `json:"fallback"`    // alias name to retry with on upstream failure, "" = none
+	// APIKeyFile names a file holding the upstream key instead —
+	// a Docker/Kubernetes secret mount keeps the key out of the
+	// process environment, where any child process (or a reader of
+	// /proc/<pid>/environ) could lift it. Mutually exclusive with
+	// APIKeyEnv: a config that sets both is refused, so there is
+	// never a question about which source wins.
+	APIKeyFile string `json:"api_key_file,omitempty"`
+	Fallback   string `json:"fallback"` // alias name to retry with on upstream failure, "" = none
 	// AllowPrivate opts this upstream into resolving to private/CGNAT
 	// addresses (e.g. a GPU box on the LAN). Link-local addresses
 	// (cloud metadata) stay refused for every alias.
@@ -92,6 +99,9 @@ func validateAlias(name string, a Alias, all map[string]Alias) error {
 	}
 	if a.APIKeyEnv != "" && (!strings.HasPrefix(a.APIKeyEnv, apiKeyEnvPrefix) || len(a.APIKeyEnv) == len(apiKeyEnvPrefix)) {
 		return fmt.Errorf("alias %q: api_key_env %q must be %s followed by a name", name, a.APIKeyEnv, apiKeyEnvPrefix)
+	}
+	if a.APIKeyEnv != "" && a.APIKeyFile != "" {
+		return fmt.Errorf("alias %q: set only one of api_key_env and api_key_file", name)
 	}
 	u, err := url.Parse(a.Upstream)
 	if err != nil || u.Scheme == "" || u.Host == "" || u.Hostname() == "" {
@@ -163,26 +173,41 @@ func listenIsLoopback(listen string) bool {
 	return isLoopbackHost(host)
 }
 
-// UpstreamKey returns the API key for an alias from the environment.
-// Keys are never stored in the config file and never logged.
+// UpstreamKey returns the API key for an alias, from the file
+// api_key_file names or from the environment variable api_key_env
+// names. Keys are never stored in the config file itself and never
+// logged. A key file that cannot be read yields "" — the alias then
+// calls its upstream keyless, and MissingKeyEnv flags the alias at
+// startup, the same as an unset variable.
 func (a Alias) UpstreamKey() string {
+	if a.APIKeyFile != "" {
+		raw, err := os.ReadFile(a.APIKeyFile)
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(string(raw))
+	}
 	if a.APIKeyEnv == "" {
 		return ""
 	}
 	return os.Getenv(a.APIKeyEnv)
 }
 
-// MissingKeyEnv lists "alias (ENV_VAR)" for every alias whose
-// api_key_env names a variable that is unset or empty in this
-// process. Such an alias would call its upstream with no key at all —
-// almost always an environment typo — so startup warns about it
-// (it is not fatal: a keyless local upstream is legitimate when no
-// api_key_env is configured at all).
+// MissingKeyEnv lists every alias whose configured key source — an
+// api_key_env variable or an api_key_file — is unset, empty or
+// unreadable in this process. Such an alias would call its upstream
+// with no key at all — almost always an environment typo — so
+// startup warns about it (it is not fatal: a keyless local upstream
+// is legitimate when no key source is configured at all).
 func (c *Config) MissingKeyEnv() []string {
 	var out []string
 	for _, name := range c.AliasNames() {
-		if env := c.Aliases[name].APIKeyEnv; env != "" && os.Getenv(env) == "" {
-			out = append(out, name+" ("+env+")")
+		a := c.Aliases[name]
+		switch {
+		case a.APIKeyEnv != "" && os.Getenv(a.APIKeyEnv) == "":
+			out = append(out, name+" ("+a.APIKeyEnv+")")
+		case a.APIKeyFile != "" && a.UpstreamKey() == "":
+			out = append(out, name+" (file "+a.APIKeyFile+")")
 		}
 	}
 	return out
