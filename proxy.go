@@ -34,6 +34,7 @@ type Router struct {
 	sem        chan struct{}             // bounds concurrent upstream relays
 	inflight   chan struct{}             // bounds concurrent requests, body read included
 	bodyBudget *byteBudget               // bounds the SUM of body bytes held by all in-flight requests
+	perSource  *sourceLimiter            // bounds the sem slots ONE source may hold at once
 }
 
 // totalBodyBudgetBytes caps the aggregate request-body memory of
@@ -340,7 +341,61 @@ func NewRouter(cfg *Config) *Router {
 		sem:        make(chan struct{}, maxConcurrentChats),
 		inflight:   make(chan struct{}, maxInflightRequests),
 		bodyBudget: newByteBudget(totalBodyBudgetBytes),
+		perSource:  newSourceLimiter(maxInflightPerSource),
 	}
+}
+
+// maxInflightPerSource bounds how many relay slots one source
+// address may hold at once. The router has a single client key by
+// design, so this cannot separate key holders from each other —
+// what it separates is one runaway (or hostile) source from the
+// operator's other clients: it can fill at most half the relay
+// semaphore, never all of it. It keys on the TCP peer, so behind
+// a front proxy every request carries the proxy's address and
+// per-client fairness is the proxy's job in that topology.
+const maxInflightPerSource = maxConcurrentChats / 2
+
+// sourceLimiter counts in-flight relays per source address.
+type sourceLimiter struct {
+	mu  sync.Mutex
+	max int
+	n   map[string]int
+}
+
+func newSourceLimiter(max int) *sourceLimiter {
+	return &sourceLimiter{max: max, n: map[string]int{}}
+}
+
+func (s *sourceLimiter) acquire(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.n[key] >= s.max {
+		return false
+	}
+	s.n[key]++
+	return true
+}
+
+func (s *sourceLimiter) release(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.n[key] <= 1 {
+		delete(s.n, key)
+	} else {
+		s.n[key]--
+	}
+}
+
+// sourceHost extracts the host part of a peer address for logging
+// and per-source accounting. The value comes from the TCP peer,
+// never from request headers, so a client cannot spoof it. (Behind
+// a front proxy the peer IS the proxy; per-client attribution is
+// then read from the proxy's own logs.)
+func sourceHost(addr string) string {
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		return host
+	}
+	return addr
 }
 
 // --- request handling -----------------------------------------------------
@@ -386,6 +441,7 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 
 func (rt *Router) handleChat(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
+	src := sourceHost(r.RemoteAddr)
 	if r.Method != http.MethodPost {
 		writeJSONErrorClose(w, r, http.StatusMethodNotAllowed, "method not allowed")
 		return
@@ -455,7 +511,7 @@ func (rt *Router) handleChat(w http.ResponseWriter, r *http.Request) {
 	body = nil // the parsed fields are the only copy the attempts need
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid request body")
-		log.Printf("chat alias=invalid status=400 ms=%d", time.Since(start).Milliseconds())
+		log.Printf("chat alias=invalid status=400 ms=%d remote=%s", time.Since(start).Milliseconds(), src)
 		return
 	}
 	// Only allowlisted fields are forwarded. Everything else in the
@@ -469,14 +525,14 @@ func (rt *Router) handleChat(w http.ResponseWriter, r *http.Request) {
 	for name := range fields {
 		if !allowedChatFields[name] {
 			writeJSONError(w, http.StatusBadRequest, "unsupported field in request body")
-			log.Printf("chat alias=invalid status=400 ms=%d field=%s", time.Since(start).Milliseconds(), sanitizeForLog(name, 32))
+			log.Printf("chat alias=invalid status=400 ms=%d field=%s remote=%s", time.Since(start).Milliseconds(), sanitizeForLog(name, 32), src)
 			return
 		}
 	}
 	alias, ok := rt.cfg.Aliases[aliasName]
 	if !ok {
 		writeJSONError(w, http.StatusBadRequest, "unknown model alias")
-		log.Printf("chat alias=%s status=400 ms=%d", safeAliasForLog(aliasName), time.Since(start).Milliseconds())
+		log.Printf("chat alias=%s status=400 ms=%d remote=%s", safeAliasForLog(aliasName), time.Since(start).Milliseconds(), src)
 		return
 	}
 	// The semaphore guards the upstream relay only, and is taken now
@@ -488,6 +544,14 @@ func (rt *Router) handleChat(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusServiceUnavailable, "too many concurrent requests")
 		return
 	}
+	// And one source may hold at most half of those slots (see
+	// maxInflightPerSource): a single client looping long streams
+	// must not be able to starve every other client of the relay.
+	if !rt.perSource.acquire(src) {
+		writeJSONError(w, http.StatusServiceUnavailable, "too many concurrent requests from this source")
+		return
+	}
+	defer rt.perSource.release(src)
 	// Attempt order: the alias itself, then its fallback (one level).
 	attempts := []struct {
 		name  string
@@ -524,7 +588,7 @@ func (rt *Router) handleChat(w http.ResponseWriter, r *http.Request) {
 		// net/http, but the body write is NOT), so the stream simply
 		// ends. The summary line records the status the client
 		// actually saw; the attempt line above carries the reason.
-		log.Printf("chat alias=%s used=- status=%d ms=%d incomplete=true", safeAliasForLog(aliasName), lastStatus, time.Since(start).Milliseconds())
+		log.Printf("chat alias=%s used=- status=%d ms=%d remote=%s incomplete=true", safeAliasForLog(aliasName), lastStatus, time.Since(start).Milliseconds(), src)
 		return
 	}
 	if used == "" {
@@ -532,7 +596,10 @@ func (rt *Router) handleChat(w http.ResponseWriter, r *http.Request) {
 		lastStatus = http.StatusBadGateway
 	}
 	// Bodies and headers (which may carry keys) are never logged.
-	log.Printf("chat alias=%s used=%s status=%d ms=%d", safeAliasForLog(aliasName), used, lastStatus, time.Since(start).Milliseconds())
+	// The peer address is: without it, an incident (a source
+	// flooding relays, a misconfigured client) cannot be attributed
+	// to anyone after the fact.
+	log.Printf("chat alias=%s used=%s status=%d ms=%d remote=%s", safeAliasForLog(aliasName), used, lastStatus, time.Since(start).Milliseconds(), src)
 }
 
 func (rt *Router) handleModels(w http.ResponseWriter, r *http.Request) {
@@ -601,12 +668,11 @@ func (rt *Router) tryAlias(w http.ResponseWriter, r *http.Request, alias Alias, 
 	if accept := r.Header.Get("Accept"); accept != "" {
 		upReq.Header.Set("Accept", accept)
 	}
-	// The upstream gets its own key from the environment — never the
-	// client's router key, and never anything from the incoming headers.
-	if alias.APIKeyEnv != "" {
-		if key := os.Getenv(alias.APIKeyEnv); key != "" {
-			upReq.Header.Set("Authorization", "Bearer "+key)
-		}
+	// The upstream gets its own key from its configured source
+	// (environment variable or key file) — never the client's
+	// router key, and never anything from the incoming headers.
+	if key := alias.UpstreamKey(); key != "" {
+		upReq.Header.Set("Authorization", "Bearer "+key)
 	}
 	// dropRequest releases this attempt's copy of the request body
 	// once the response is committed to the client. Until it runs,
@@ -629,6 +695,17 @@ func (rt *Router) tryAlias(w http.ResponseWriter, r *http.Request, alias Alias, 
 		return 0, false, true, err
 	}
 	defer resp.Body.Close()
+	// A 101 is not a chat response: it is the upstream asking to
+	// switch this connection to another protocol (websockets and
+	// the like), which this router does not speak. Left to the
+	// relay paths below it would be written to the client as a
+	// 101 of our own, flipping OUR side into upgrade mode and
+	// handing the client a raw protocol stream. Treat it as an
+	// upstream failure like any other unusable answer.
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+		return resp.StatusCode, false, true, fmt.Errorf("upstream attempted a protocol switch (101)")
+	}
 	// The idle timer starts NOW, before any body handling: the
 	// bounded drains below (5xx, unexpected content type) read the
 	// body too, and an upstream that sends headers and then stalls
@@ -990,11 +1067,11 @@ func authMiddleware(next http.Handler) http.Handler {
 		// so refuse it. With a key set, the key itself is the
 		// credential and Host adds nothing; with ROUTER_ALLOW_OPEN=1
 		// the operator has explicitly accepted a trusted network.
-		if os.Getenv("ROUTER_API_KEY") == "" && os.Getenv("ROUTER_ALLOW_OPEN") != "1" {
+		if effectiveRouterKey() == "" && os.Getenv("ROUTER_ALLOW_OPEN") != "1" {
 			// An empty Host (HTTP/1.0-style) is refused too: local
 			// clients always name the host they meant to reach.
 			if host := hostOnly(r.Host); host == "" || !isLoopbackHost(host) {
-				authFailures.record(http.StatusForbidden)
+				authFailures.record(http.StatusForbidden, sourceHost(r.RemoteAddr))
 				writeJSONErrorClose(w, r, http.StatusForbidden, "forbidden host")
 				return
 			}
@@ -1013,12 +1090,12 @@ func authMiddleware(next http.Handler) http.Handler {
 		// Header.Get would silently use the first of several
 		// Authorization headers; ambiguity here is refused outright.
 		if len(r.Header.Values("Authorization")) > 1 {
-			authFailures.record(http.StatusBadRequest)
+			authFailures.record(http.StatusBadRequest, sourceHost(r.RemoteAddr))
 			writeJSONErrorClose(w, r, http.StatusBadRequest, "multiple authorization headers")
 			return
 		}
 		if !clientKeyOK(r.Header.Get("Authorization")) {
-			authFailures.record(http.StatusUnauthorized)
+			authFailures.record(http.StatusUnauthorized, sourceHost(r.RemoteAddr))
 			writeJSONErrorClose(w, r, http.StatusUnauthorized, "unauthorized")
 			return
 		}
@@ -1028,9 +1105,11 @@ func authMiddleware(next http.Handler) http.Handler {
 
 // authFailures makes authentication rejections visible in the log —
 // brute-force attempts and misconfigured clients are otherwise
-// invisible — without logging anything about the requests
-// themselves: counts by status only, never header values, paths or
-// addresses. Reports are throttled to at most one line per minute;
+// invisible — without logging anything the REQUEST supplied: counts
+// by status, never header values or paths. The one addition is the
+// most recent peer host: it comes from the TCP connection, not from
+// request text, and without any source at all a flood cannot be
+// attributed. Reports are throttled to at most one line per minute;
 // the first failure reports immediately.
 var authFailures = &authFailureLog{window: time.Minute}
 
@@ -1041,9 +1120,10 @@ type authFailureLog struct {
 	unauth     int
 	badRequest int
 	forbidden  int
+	lastRemote string
 }
 
-func (f *authFailureLog) record(status int) {
+func (f *authFailureLog) record(status int, remote string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	switch status {
@@ -1054,8 +1134,9 @@ func (f *authFailureLog) record(status int) {
 	case http.StatusForbidden:
 		f.forbidden++
 	}
+	f.lastRemote = remote
 	if time.Since(f.last) >= f.window {
-		log.Printf("auth failures since last report: status401=%d status400=%d status403=%d", f.unauth, f.badRequest, f.forbidden)
+		log.Printf("auth failures since last report: status401=%d status400=%d status403=%d last_remote=%s", f.unauth, f.badRequest, f.forbidden, f.lastRemote)
 		f.unauth, f.badRequest, f.forbidden = 0, 0, 0
 		f.last = time.Now()
 	}
@@ -1070,11 +1151,29 @@ func hostOnly(hostport string) string {
 	return strings.Trim(hostport, "[]")
 }
 
-// clientKeyOK compares the presented Bearer key with ROUTER_API_KEY in
-// constant time (both sides are hashed first, so the comparison does
-// not leak length or prefix information through timing).
+// routerKey holds the router's own client key when main loaded it
+// from the file ROUTER_API_KEY_FILE names; empty means the key
+// comes from the ROUTER_API_KEY variable. main sets it once before
+// the server starts; nothing else writes it.
+var routerKey string
+
+// effectiveRouterKey is the client key from whichever source
+// configured it. Keeping the key in a file (a Docker/Kubernetes
+// secret mount) keeps it out of the process environment, where
+// any child process — or a reader of /proc/<pid>/environ — could
+// lift it.
+func effectiveRouterKey() string {
+	if routerKey != "" {
+		return routerKey
+	}
+	return os.Getenv("ROUTER_API_KEY")
+}
+
+// clientKeyOK compares the presented Bearer key with the router key
+// in constant time (both sides are hashed first, so the comparison
+// does not leak length or prefix information through timing).
 func clientKeyOK(rAuth string) bool {
-	want := os.Getenv("ROUTER_API_KEY")
+	want := effectiveRouterKey()
 	if want == "" {
 		return true
 	}
